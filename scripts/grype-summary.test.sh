@@ -74,14 +74,19 @@ run_case() {
       assert_not_contains "$out" "malformed input | with pipe char" "literal pipe escaped"
       assert_contains "$out" "malformed input &#124; with pipe char" "pipe rendered as HTML entity"
       assert_contains "$out" "<details>" "table is collapsed"
+      assert_contains "$out.report" "status=warning" "report: critical/high is a warning"
+      assert_contains "$out.report" "summary=🔴 1 critical · 🟠 1 high · 🟡 1 medium · ❓ 1 unknown" "report: table line"
       ;;
     clean)
       assert_contains "$out" "Grype vulnerability scan" "header present"
       assert_contains "$out" "✅ No vulnerabilities reported." "clean message"
       assert_not_contains "$out" "<details>" "no table when clean"
+      assert_contains "$out.report" "status=success" "report: clean is a success"
+      assert_contains "$out.report" "summary=no findings" "report: clean line"
       ;;
     missing)
       assert_contains "$out" "No SARIF file found" "missing-file message"
+      assert_contains "$out.report" "status=neutral" "report: no SARIF is neutral"
       ;;
   esac
 

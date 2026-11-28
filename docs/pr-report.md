@@ -10,7 +10,7 @@ different workflows. `pr-report.yml` replaces them with one comment per PR:
 |---|---|---|
 | ✅ Build · .NET (Backend.slnx) | passed · 51/51 tests · 🟢 84.2 % lines | run |
 | ⚠️ Build · Node (src/frontend) | 129/129 tests · 🟡 71.5 % lines · 3 warnings | run |
-| ⚠️ Image scan · api | warnings · 0 critical, 2 high | run |
+| ⚠️ Image scan · api | 🟠 2 high · 🟡 5 medium | run |
 | ✅ E2E (Playwright) | passed · 34/34 tests · 2m 10s | run |
 | ℹ️ Frontend coverage (unit + e2e) | unit 🟡 71.5 % · e2e 🟡 54.0 % · combined 🟢 82.3 % (+108 lines from e2e) | run |
 
@@ -74,6 +74,10 @@ The e2e workflows take the same input: `playwright-e2e.yml` with `pr_report_enab
 `e2e-coverage-summary.yml` adds `coverage-frontend` (unit, e2e and combined line coverage, and how
 much e2e adds, in covered lines), both in place of their own comments.
 
+`scan-image.yml` with `pr_report_enabled: true` adds one section per image (`image-scan-<postfix>`,
+e.g. "Image scan · api"): the findings per severity, ⚠️ with any critical or high finding, ✅
+otherwise; the body is the findings table that used to be its comment.
+
 Coverage is coloured 🔴 below 40 %, 🟡 below 80 % and 🟢 from 80 %; change it with
 `coverage_thresholds: "50 90"` on `pr-build.yml` and `e2e-coverage-summary.yml`. The colour is
 informational and never changes a section's status.
@@ -81,16 +85,16 @@ informational and never changes a section's status.
 A job of your own adds a section like this:
 
 ```yaml
-      - name: Add the scan to the PR report
+      - name: Add the load test to the PR report
         if: always() && github.event_name == 'pull_request'
         uses: hwinther/reusable-workflows/.github/actions/pr-report-section@<sha> # vX.Y.Z
         with:
-          id: image-scan-api
-          title: Image scan · api
-          status: ${{ steps.scan.outcome }}
-          summary: 0 critical, 2 high
-          content_file: ${{ runner.temp }}/grype-summary.md
-          order: "30"
+          id: load-test
+          title: Load test (k6)
+          status: ${{ steps.k6.outcome }}
+          summary: p95 180 ms · 0 errors
+          content_file: ${{ runner.temp }}/k6-summary.md
+          order: "45"
 ```
 
 Order conventions: 10 build, 20 tests, 30 image scan, 40 e2e, 50 preview.
