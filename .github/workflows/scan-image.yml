@@ -56,6 +56,11 @@ on:
         required: false
         type: boolean
         default: false
+      pr_report_enabled:
+        description: "Add the Grype findings to the combined PR report (pr-report.yml) as the section image-scan-<postfix>, instead of their own PR comment. Needs a pr-report.yml caller in the repo."
+        required: false
+        type: boolean
+        default: false
       generate_supply_chain_artifacts:
         description: "Generate CycloneDX SBOM and Grype JSON for downstream cosign attestations in image-push.yml"
         required: false
@@ -127,6 +132,7 @@ jobs:
           code_scanning_upload_enabled: ${{ inputs.code_scanning_upload_enabled }}
           release_asset_upload_enabled: ${{ inputs.release_asset_upload_enabled }}
           cosign_supply_chain_attest_enabled: ${{ inputs.generate_supply_chain_artifacts }}
+          pr_report_enabled: ${{ inputs.pr_report_enabled }}
           github_token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Hash supply-chain predicates

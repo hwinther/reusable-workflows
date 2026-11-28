@@ -56,6 +56,10 @@ inputs:
     required: false
     description: "Upload the SBOMs and Grype JSON as workflow artifacts. Set to false when the account's Actions storage quota is used up (uploads then fail the job with \"Artifact storage quota has been hit\"); the files are still written to runner.temp and used by later steps in the same job (cosign attestations, job summary)."
     default: "true"
+  pr_report_enabled:
+    required: false
+    description: "Set to 'true' to add the Grype findings to the combined PR report (pr-report.yml) as the section image-scan-<postfix>, instead of the PR comment."
+    default: "false"
   github_token:
     required: false
     description: "Token for the Grype-summary PR comment."
@@ -200,6 +204,9 @@ runs:
         category: ${{ steps.paths.outputs.sarif_category }}
         github_token: ${{ inputs.github_token }}
         pr_comment_identifier: ${{ steps.paths.outputs.pr_comment_identifier }}
+        pr_report_enabled: ${{ inputs.pr_report_enabled }}
+        pr_report_id: image-scan-${{ inputs.container_image_name_postfix }}${{ inputs.artifact_name_suffix != '' && format('-{0}', inputs.artifact_name_suffix) || '' }}
+        pr_report_title: Image scan · ${{ inputs.container_image_name_postfix }}${{ inputs.artifact_name_suffix != '' && format(' ({0})', inputs.artifact_name_suffix) || '' }}
 
     - name: Enforce Grype vulnerability gate
       if: ${{ inputs.grype_scan_enabled == 'true' && inputs.grype_fail_build == 'true' && steps.grype-scan.outcome == 'failure' }}

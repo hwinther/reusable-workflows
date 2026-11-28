@@ -8,6 +8,10 @@
 #   CATEGORY            — Code Scanning category (display + link query)
 #   TOP_N               — cap on findings rendered inline (default 20)
 #   GITHUB_SERVER_URL, GITHUB_REPOSITORY, BRANCH — for the deep link
+#
+# Besides $OUT_MD it writes "$OUT_MD.report": the PR report's table line (summary=, e.g.
+# "🔴 1 critical · 🟠 2 high · 🟡 5 medium") and status= (warning with critical or high findings,
+# success otherwise, neutral without a SARIF file).
 
 set -uo pipefail
 
@@ -29,6 +33,10 @@ if [ -n "$GITHUB_REPOSITORY" ] && [ -n "$BRANCH" ]; then
   LINK="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/security/code-scanning?query=${ENC_QUERY}"
 fi
 
+write_report() {
+  printf 'status=%s\nsummary=%s\n' "$1" "$2" > "${OUT_MD}.report"
+}
+
 write_link_footer() {
   if [ -n "$LINK" ]; then
     echo "" >> "$OUT_MD"
@@ -47,6 +55,7 @@ if [ ! -f "$SARIF_FILE" ]; then
     echo "_No SARIF file found at \`${SARIF_FILE}\`._"
   } > "$OUT_MD"
   write_link_footer
+  write_report neutral "no scan results"
   exit 0
 fi
 
@@ -59,6 +68,7 @@ if [ "$TOTAL" -eq 0 ]; then
     echo "✅ No vulnerabilities reported."
   } > "$OUT_MD"
   write_link_footer
+  write_report success "no findings"
   exit 0
 fi
 
@@ -162,3 +172,20 @@ fi
 } > "$OUT_MD"
 
 write_link_footer
+
+# The PR report's line: the same bands, lower case, " · " between them.
+REPORT_BITS=()
+[ "${CRIT:-0}" -gt 0 ] && REPORT_BITS+=("🔴 ${CRIT} critical")
+[ "${HIGH:-0}" -gt 0 ] && REPORT_BITS+=("🟠 ${HIGH} high")
+[ "${MED:-0}" -gt 0 ] && REPORT_BITS+=("🟡 ${MED} medium")
+[ "${LOW:-0}" -gt 0 ] && REPORT_BITS+=("🔵 ${LOW} low")
+[ "${UNK:-0}" -gt 0 ] && REPORT_BITS+=("❓ ${UNK} unknown")
+REPORT_LINE=""
+for bit in "${REPORT_BITS[@]}"; do
+  REPORT_LINE="${REPORT_LINE:+$REPORT_LINE · }$bit"
+done
+if [ "${CRIT:-0}" -gt 0 ] || [ "${HIGH:-0}" -gt 0 ]; then
+  write_report warning "${REPORT_LINE:-${TOTAL} findings}"
+else
+  write_report success "${REPORT_LINE:-${TOTAL} findings}"
+fi

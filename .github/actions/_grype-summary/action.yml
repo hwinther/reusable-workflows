@@ -29,6 +29,18 @@ inputs:
     required: false
     description: "Sticky comment id — set per category to avoid stomping when scanning multiple images."
     default: "grype-summary"
+  pr_report_enabled:
+    required: false
+    description: "Set to 'true' to add the findings to the combined PR report (pr-report.yml) as a section, instead of the PR comment."
+    default: "false"
+  pr_report_id:
+    required: false
+    description: "Section id in the PR report, unique per scanned image (e.g. image-scan-api)."
+    default: "image-scan"
+  pr_report_title:
+    required: false
+    description: 'Section title in the PR report, e.g. "Image scan · api".'
+    default: "Image scan"
   top_n:
     required: false
     description: "Maximum findings rendered inline; remainder live in Code Scanning."
@@ -50,19 +62,36 @@ runs:
       run: |
         bash "$GITHUB_ACTION_PATH/scripts/parse.sh"
         cat "$OUT_MD" >> "$GITHUB_STEP_SUMMARY"
+        delimiter="GRYPE_SUMMARY_$(openssl rand -hex 16)"
         {
-          echo 'markdown<<GRYPE_SUMMARY_EOF'
+          echo "markdown<<${delimiter}"
           cat "$OUT_MD"
-          echo 'GRYPE_SUMMARY_EOF'
+          echo ""
+          echo "${delimiter}"
+          echo "md_file=${OUT_MD}"
+          cat "${OUT_MD}.report" 2>/dev/null || true
         } >> "$GITHUB_OUTPUT"
 
     - name: Update PR comment with Grype findings
       if: |
         inputs.pr_comment_enabled == 'true'
+        && inputs.pr_report_enabled != 'true'
         && github.event_name == 'pull_request'
         && inputs.github_token != ''
       uses: hwinther/reusable-workflows/.github/actions/_sticky-pr-comment@v2
+      continue-on-error: true
       with:
         github_token: ${{ inputs.github_token }}
         comment_identifier: ${{ inputs.pr_comment_identifier }}
         comment_content: ${{ steps.parse.outputs.markdown }}
+
+    - name: Add the findings to the PR report
+      if: inputs.pr_report_enabled == 'true' && github.event_name == 'pull_request'
+      uses: hwinther/reusable-workflows/.github/actions/pr-report-section@v2
+      with:
+        id: ${{ inputs.pr_report_id }}
+        title: ${{ inputs.pr_report_title }}
+        status: ${{ steps.parse.outputs.status || 'neutral' }}
+        summary: ${{ steps.parse.outputs.summary }}
+        content_file: ${{ steps.parse.outputs.md_file }}
+        order: "30"
