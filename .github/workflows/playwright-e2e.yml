@@ -370,6 +370,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           IMAGE_ARTIFACTS_JSON: ${{ inputs.image_artifacts_json }}
           RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
         run: |
           set -euo pipefail
           download_dir="${RUNNER_TEMP}/e2e-images"
@@ -395,8 +396,14 @@ jobs:
               loaded=$(docker load -i "$archive" | sed -n 's/^Loaded image: //p' | head -1)
             fi
             [ -n "$loaded" ] || { echo "::error::docker load produced no image for $artifact_name"; exit 1; }
-            echo "${env_var}=${loaded}" >> "$GITHUB_ENV"
-            echo "Set ${env_var}=${loaded}"
+            # Hand compose a run-unique local tag, not the loaded registry tag. On a tag build that is
+            # :latest, which compose pulls even with --policy missing, replacing the fresh build with
+            # the published image; and jobs sharing one Docker daemon can overwrite each other's
+            # :latest. The .invalid host (RFC 2606) can never resolve, so its pull fails and is ignored.
+            local_ref="e2e.invalid/$(printf '%s' "$env_var" | tr '[:upper:]_' '[:lower:]-'):${RUN_ID}-${RUN_ATTEMPT}"
+            docker tag "$loaded" "$local_ref"
+            echo "${env_var}=${local_ref}" >> "$GITHUB_ENV"
+            echo "Set ${env_var}=${local_ref} (loaded ${loaded})"
           done < <(echo "$IMAGE_ARTIFACTS_JSON" | jq -r 'to_entries[] | "\(.key)\t\(.value)"')
 
       - name: Pull non-artifact compose images
@@ -405,11 +412,10 @@ jobs:
         env:
           COMPOSE_FILE: ${{ inputs.compose_file }}
         run: |
-          # Pull external services (postgres, redis, etc.). --policy missing skips images that are
-          # already local, so the images loaded from image_artifacts_json are never replaced: on a
-          # tag build they are tagged :latest, which also exists in the registry, and a plain pull
-          # overwrote the fresh build with the previously published image. Failures are ignored
-          # for local-only images that aren't in the registry.
+          # Pull external services (postgres, redis, etc.). Images loaded from image_artifacts_json
+          # run under a run-unique e2e.invalid/ tag (see "Resolve images"), which no registry has, so
+          # their pull fails and is ignored. --policy missing skips other images already present,
+          # except :latest, which compose always pulls.
           docker compose -f "$COMPOSE_FILE" pull --policy missing --ignore-pull-failures || true
 
       - name: Start compose stack
