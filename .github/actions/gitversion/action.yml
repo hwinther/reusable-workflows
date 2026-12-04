@@ -10,9 +10,12 @@ inputs:
     default: ''
   override_config:
     description: |
-      GitVersion /overrideconfig entries, one `key=value` per line (e.g. `tag-prefix=v`).
-      gittools/actions silently drops lines that aren't key=value, so nested YAML such as
-      `branches:` blocks can't be passed here; put those in the repo's GitVersion.yml.
+      GitVersion --override-config entries, one `key=value` per line (e.g. `tag-prefix=v`).
+      GitVersion 7 nests settings under `calculation` and `output`; a key without a dot is sent
+      as `calculation.<key>` (except `workflow`), so `tag-prefix=v` keeps working. Use the full
+      path for output settings (`output.<key>=...`). GitVersion 7 fails on an invalid key instead
+      of ignoring it. Nested YAML such as `branches:` blocks can't be passed here; put those in
+      the repo's GitVersion.yml.
     default: ''
   persist_checkout_credentials:
     description: 'actions/checkout persist-credentials; set true only if a later step in the same job runs git push using this clone.'
@@ -68,14 +71,15 @@ runs:
         git checkout -q -B main
       fi
 
-  # GitVersion is a .NET tool. GitHub-hosted runners ship .NET; a self-hosted runner may not
-  # (runs_on: self-hosted). Install a user-local SDK only when dotnet is missing, under the
-  # runner's tool cache so a non-root runner can write it and later runs reuse it.
-  - name: Check for dotnet
+  # GitVersion 7 is a .NET tool that needs the .NET 10 SDK (gittools/actions v5 requests the
+  # net10.0 target). GitHub-hosted runners ship it; a self-hosted runner may have no dotnet or an
+  # older one (runs_on: self-hosted). Install a user-local SDK only when no 10.x SDK is there,
+  # under the runner's tool cache so a non-root runner can write it and later runs reuse it.
+  - name: Check for the .NET 10 SDK
     id: dotnet
     shell: bash
     run: |
-      if command -v dotnet >/dev/null 2>&1; then
+      if command -v dotnet >/dev/null 2>&1 && dotnet --list-sdks 2>/dev/null | grep -q '^10\.'; then
         echo "present=true" >> "$GITHUB_OUTPUT"
       else
         echo "present=false" >> "$GITHUB_OUTPUT"
@@ -92,15 +96,44 @@ runs:
       dotnet-version: '10.0.x'
 
   - name: Install GitVersion
-    uses: gittools/actions/gitversion/setup@7417b1089e2c7de93510f1901d656ddf60bb024f # v4.7.0
+    uses: gittools/actions/gitversion/setup@389fe43e6b0189b98c40c43553070ac029304635 # v5.0.0
     with:
-      versionSpec: '6.8.x'
+      versionSpec: '7.0.x'
+
+  # GitVersion 7 only accepts nested override keys (calculation.tag-prefix, output.*). Map the
+  # flat keys callers pass today (tag-prefix=v) to calculation.<key>, so existing callers keep
+  # working; keys that already have a dot, and the top-level workflow key, pass through.
+  - name: Map override keys to the GitVersion 7 layout
+    id: override_config
+    shell: bash
+    env:
+      OVERRIDE_CONFIG: ${{ inputs.override_config }}
+    run: |
+      mapped=""
+      while IFS= read -r line || [ -n "$line" ]; do
+        line="${line%$'\r'}"
+        [ -z "${line//[[:space:]]/}" ] && continue
+        key="${line%%=*}"
+        if [[ "$line" == *=* && "$key" != *.* && "$key" != workflow ]]; then
+          line="calculation.$line"
+        fi
+        mapped+="$line"$'\n'
+      done <<< "$OVERRIDE_CONFIG"
+      delimiter="OVERRIDE_$(openssl rand -hex 16)"
+      {
+        echo "value<<${delimiter}"
+        printf '%s' "$mapped"
+        echo "${delimiter}"
+      } >> "$GITHUB_OUTPUT"
+      if [ -n "$mapped" ]; then
+        printf 'GitVersion override config:\n%s' "$mapped"
+      fi
 
   - name: Determine next version
     id: determine_version_values
-    uses: gittools/actions/gitversion/execute@7417b1089e2c7de93510f1901d656ddf60bb024f # v4.7.0
+    uses: gittools/actions/gitversion/execute@389fe43e6b0189b98c40c43553070ac029304635 # v5.0.0
     with:
-      overrideConfig: ${{ inputs.override_config }}
+      overrideConfig: ${{ steps.override_config.outputs.value }}
 
   # A pull_request build checks out refs/pull/<N>/merge, so GitVersion labels it
   # "PullRequest<N>" (no branch rule can see the source branch there). Swap that label for the
@@ -113,7 +146,9 @@ runs:
       EVENT_NAME: ${{ github.event_name }}
       HEAD_REF: ${{ github.head_ref }}
       SEMVER: ${{ steps.determine_version_values.outputs.semVer }}
-      LABEL: ${{ steps.determine_version_values.outputs.preReleaseLabel }}
+      # v5 renamed the outputs: preReleaseLabel is now "PullRequest12.3"; the name alone is
+      # preReleaseLabelName.
+      LABEL: ${{ steps.determine_version_values.outputs.preReleaseLabelName }}
     run: |
       semver="$SEMVER"
       if [[ "$EVENT_NAME" == pull_request* && -n "$HEAD_REF" && "$LABEL" == PullRequest* ]]; then
