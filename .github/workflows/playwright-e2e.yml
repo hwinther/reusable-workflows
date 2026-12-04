@@ -405,9 +405,12 @@ jobs:
         env:
           COMPOSE_FILE: ${{ inputs.compose_file }}
         run: |
-          # Pull external services (postgres, redis, etc.); ignore failures for
-          # services backed by locally-loaded images that aren't in the registry.
-          docker compose -f "$COMPOSE_FILE" pull --ignore-pull-failures || true
+          # Pull external services (postgres, redis, etc.). --policy missing skips images that are
+          # already local, so the images loaded from image_artifacts_json are never replaced: on a
+          # tag build they are tagged :latest, which also exists in the registry, and a plain pull
+          # overwrote the fresh build with the previously published image. Failures are ignored
+          # for local-only images that aren't in the registry.
+          docker compose -f "$COMPOSE_FILE" pull --policy missing --ignore-pull-failures || true
 
       - name: Start compose stack
         if: ${{ inputs.compose_file != '' }}
