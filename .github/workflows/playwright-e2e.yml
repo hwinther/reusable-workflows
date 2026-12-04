@@ -647,7 +647,9 @@ jobs:
           COVERAGE_PATHS_JSON: ${{ inputs.coverage_paths_json }}
         run: |
           set -euo pipefail
-          out=/tmp/comment.md
+          # RUNNER_TEMP, not /tmp: several runner users can share one host, and /tmp is sticky, so a
+          # file left by another user cannot be overwritten ("Permission denied").
+          out="${RUNNER_TEMP}/comment.md"
           compose_dir="${RUNNER_TEMP}/e2e-compose"
           if [ ! -f "$REPORT_JSON" ]; then
             {
