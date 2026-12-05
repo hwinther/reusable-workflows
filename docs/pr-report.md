@@ -82,6 +82,15 @@ Coverage is coloured 🔴 below 40 %, 🟡 below 80 % and 🟢 from 80 %; change
 `coverage_thresholds: "50 90"` on `pr-build.yml` and `e2e-coverage-summary.yml`. The colour is
 informational and never changes a section's status.
 
+.NET coverage (the build line and the build section's "Code coverage" table) is ReportGenerator's
+merge of every test project's Cobertura file, counted from the covered and coverable lines. It
+leaves out source-generated code: paths under `obj/` and `*.g.cs` files, which tests can't usefully
+cover and which ReportGenerator counts twice when a generated file has nested classes. Change the
+filter with `dotnet_coverage_file_filters` on `pr-build.yml` (ReportGenerator `-filefilters`
+syntax; `""` counts every file). The raw per-project files in the `quality-dotnet` artifact are
+unfiltered; exclude generated code there with coverlet's `excludeByFile` in the repo's
+`testconfig.json`.
+
 A job of your own adds a section like this:
 
 ```yaml

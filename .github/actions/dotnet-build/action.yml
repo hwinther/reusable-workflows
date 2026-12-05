@@ -51,6 +51,13 @@ inputs:
     required: false
     description: 'Colours of the line coverage in the summary output, "red green": below red is 🔴, below green 🟡, else 🟢.'
     default: "40 80"
+  coverage_file_filters:
+    required: false
+    description: >-
+      ReportGenerator -filefilters for the coverage section, the PR report line and the HTML report.
+      The default leaves out source-generated code (paths under obj/ and *.g.cs files), which tests
+      can't usefully cover. Set to "" to count every file.
+    default: '-*/obj/*;-*\obj\*;-*.g.cs'
 outputs:
   pr-comment:
     description: "Combined PR comment with build status"
@@ -357,35 +364,10 @@ runs:
       echo "Wrote test summary to $OUTPUT"
       echo "::endgroup::"
 
-  - name: Code coverage report
-    uses: irongut/CodeCoverageSummary@51cc3a756ddcd398d447c044c02cb6aa83fdae95 # v1.3.0
-    if: steps.run-tests.outcome != 'skipped' && inputs.test == 'true'
-    with:
-      filename: "**/coverage.cobertura.*.xml"
-      badge: true
-      fail_below_min: false
-      format: markdown
-      hide_branch_rate: false
-      hide_complexity: true
-      indicators: true
-      output: both
-      thresholds: "60 80"
-
-  - name: Move code coverage report to temp folder
-    shell: bash
-    if: steps.run-tests.outcome != 'skipped' && inputs.test == 'true'
-    run: |
-      {
-        echo "<details>"
-        echo "<summary>📊 Code coverage report</summary>"
-        echo ""
-        cat code-coverage-results.md
-        echo ""
-        echo "</details>"
-        echo ""
-      } > $TEMP_DIR/code-coverage-results.md
-      rm code-coverage-results.md
-
+  # Every coverage figure in the comment comes from ReportGenerator's merge of the per-project
+  # Cobertura files. Reading the files one by one goes wrong two ways: a test project that
+  # instruments nothing writes an empty file with line-rate 1, and averaging rates per file counts
+  # it as 100 %; and source-generated files are counted under their outer and nested classes.
   - name: Cache ReportGenerator tool
     id: cache-reportgenerator
     if: steps.run-tests.outcome != 'skipped' && inputs.test == 'true'
@@ -401,15 +383,28 @@ runs:
     continue-on-error: true
     env:
       REPORTGENERATOR_CACHE_HIT: ${{ steps.cache-reportgenerator.outputs.cache-hit }}
+      FILE_FILTERS: ${{ inputs.coverage_file_filters }}
     run: |
       COVERAGE_REPORT_DIR="$TEMP_DIR/coverage-report"
       echo "::group::ReportGenerator"
       if [ "$REPORTGENERATOR_CACHE_HIT" != "true" ]; then
         dotnet tool install -g dotnet-reportgenerator-globaltool --version 5.4.4
       fi
-      reportgenerator -reports:**/coverage.cobertura.*.xml -targetdir:"$COVERAGE_REPORT_DIR" "-reporttypes:MarkdownSummaryGithub;Html"
+      args=(-reports:**/coverage.cobertura.*.xml -targetdir:"$COVERAGE_REPORT_DIR" "-reporttypes:MarkdownSummaryGithub;Html;JsonSummary;Cobertura")
+      if [ -n "$FILE_FILTERS" ]; then args+=("-filefilters:$FILE_FILTERS"); fi
+      reportgenerator "${args[@]}"
       echo "report-path=$COVERAGE_REPORT_DIR" >> $GITHUB_OUTPUT
       echo "::endgroup::"
+
+  - name: Write the code coverage section
+    if: steps.run-tests.outcome != 'skipped' && inputs.test == 'true' && steps.reportgenerator.outcome == 'success'
+    shell: bash
+    env:
+      SUMMARY_JSON: ${{ env.TEMP_DIR }}/coverage-report/Summary.json
+      OUT_MD: ${{ env.TEMP_DIR }}/code-coverage-results.md
+      COVERAGE_THRESHOLDS: ${{ inputs.coverage_thresholds }}
+      FILE_FILTERS: ${{ inputs.coverage_file_filters }}
+    run: bash "$GITHUB_ACTION_PATH/scripts/coverage-table.sh"
 
   - name: Copy ReportGenerator summary to temp folder
     shell: bash
@@ -418,7 +413,7 @@ runs:
       if [ -f "$TEMP_DIR/coverage-report/SummaryGithub.md" ]; then
         {
           echo "<details>"
-          echo "<summary>📊 Coverage report (ReportGenerator)</summary>"
+          echo "<summary>📊 Coverage per class (ReportGenerator)</summary>"
           echo ""
           cat "$TEMP_DIR/coverage-report/SummaryGithub.md"
           echo ""
@@ -515,8 +510,10 @@ runs:
       tests_format: ${{ steps.run-tests.outcome != 'skipped' && inputs.test == 'true' && 'trx' || '' }}
       tests_path: ${{ inputs.working_directory != '' && inputs.working_directory || '.' }}
       tests_failed: ${{ steps.run-tests.outcome == 'failure' }}
-      coverage_dir: ${{ inputs.working_directory != '' && inputs.working_directory || '.' }}
-      coverage_name: "coverage.cobertura*.xml"
+      # ReportGenerator's merged, filtered Cobertura, so the line matches the coverage section; the
+      # raw per-project files only when ReportGenerator didn't run.
+      coverage_dir: ${{ steps.reportgenerator.outcome == 'success' && format('{0}/coverage-report', env.TEMP_DIR) || (inputs.working_directory != '' && inputs.working_directory || '.') }}
+      coverage_name: ${{ steps.reportgenerator.outcome == 'success' && 'Cobertura.xml' || 'coverage.cobertura*.xml' }}
       git_status_file: ${{ env.TEMP_DIR }}/git-status.md
       coverage_thresholds: ${{ inputs.coverage_thresholds }}
 
