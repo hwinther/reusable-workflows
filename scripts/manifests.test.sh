@@ -402,6 +402,7 @@ python3 "$SCRIPTS/manifest-report.py" app.yaml "$WORK/areas-base.jsonl" "$WORK/a
 expect_grep "node lists 3 areas and the rest as +N" 'api:2<br/><i>replicas, image, env +2</i>"\]:::changed' "$WORK/report-areas.md"
 expect_grep "dyff summary lists every area" '<summary><b>changed</b> Deployment/api: replicas, image, env, probes, scheduling</summary>' "$WORK/report-areas.md"
 expect_grep "top-level field as the area" '<summary><b>changed</b> ConfigMap/cfg: data</summary>' "$WORK/report-areas.md"
-expect_grep "Ingress rules area" '<summary><b>changed</b> Ingress/app: rules</summary>' "$WORK/report.md"
+expect_grep "Ingress rules area" '<summary><b>changed</b> app.yaml → Ingress/app: rules</summary>' "$WORK/report.md"
+expect_grep "dyff summary names its render" '<summary><b>changed</b> preview/app.yaml → Ingress/app: rules</summary>' "$WORK/report.md"
 
 exit "$fail"

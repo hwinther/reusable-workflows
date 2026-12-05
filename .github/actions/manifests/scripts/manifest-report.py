@@ -639,7 +639,7 @@ def resource_details(base, head, status, tmp, prefix=""):
     return details
 
 
-def chart_section(k, base, head, tmp):
+def chart_section(k, base, head, tmp, prefix=""):
     """The templated chart of one changed HelmRelease, base vs head: lines and details."""
     lines = ["", f"##### `{k}` chart", ""]
     old, old_notes = (
@@ -667,7 +667,7 @@ def chart_section(k, base, head, tmp):
     drawing = mermaid(old, new, status, "changed") if changed else None
     if drawing:
         lines += ["", drawing]
-    return lines, resource_details(old, new, status, tmp, prefix=f"{k} → ")
+    return lines, resource_details(old, new, status, tmp, prefix=f"{prefix}{k} → ")
 
 
 def section(name, base, head, tmp, scope="all", helm=False, rebuilt_images=()):
@@ -692,11 +692,13 @@ def section(name, base, head, tmp, scope="all", helm=False, rebuilt_images=()):
         drawing = f"<details><summary>Resource map</summary>\n\n{drawing}\n\n</details>"
     if drawing:
         lines += ["", drawing]
-    details = resource_details(base, head, status, tmp)
+    # With several renders the same resource can change in each; name the render.
+    prefix = f"{name} → " if name else ""
+    details = resource_details(base, head, status, tmp, prefix)
     if helm:
         for k in sorted(k for k in status if status[k] in ("changed", "added")):
             if head[k]["kind"] == "HelmRelease":
-                chart_lines, chart_details = chart_section(k, base, head, tmp)
+                chart_lines, chart_details = chart_section(k, base, head, tmp, prefix)
                 lines += chart_lines
                 details += chart_details
     return "\n".join(lines) + "\n", details
