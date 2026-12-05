@@ -23,9 +23,10 @@ read -r COV_RED COV_GREEN _ <<< "${COVERAGE_THRESHOLDS:-40 80}"
   echo ""
   echo "| Assembly | Lines | Branches | Health |"
   echo "|---|---:|---:|:---:|"
-  # Rates come from the counts, never from RG's rounded percentages or an average of rates.
+  # Rates come from the counts, never from an average of rates; truncated to one decimal like
+  # ReportGenerator, so the table matches its section below.
   jq -r --argjson red "$COV_RED" --argjson green "$COV_GREEN" '
-    def pct(c; t): if t > 0 then ((c * 1000 / t | round) / 10 | tostring | if test("[.]") then . else . + ".0" end) + " %" else "–" end;
+    def pct(c; t): if t > 0 then ((c * 1000 / t | floor) / 10 | tostring | if test("[.]") then . else . + ".0" end) + " %" else "–" end;
     def cell(c; t): if t > 0 then "\(pct(c; t)) (\(c) / \(t))" else "–" end;
     def mark(c; t): if t == 0 then "–" else (c * 100 / t) as $p | if $p < $red then "🔴" elif $p < $green then "🟡" else "🟢" end end;
     def row(name; cl; tl; cb; tb; bold):
