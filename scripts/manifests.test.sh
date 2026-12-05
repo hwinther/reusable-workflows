@@ -389,4 +389,20 @@ expect_grep "same base images" '`api`: `backend/global.json` changed; the base i
 if grep -q "No change in any render" "$WORK/report-img2.md"; then bad "rebuilt render is not folded under map changed"; else pass "rebuilt render is not folded under map changed"; fi
 if grep -q "Deployment/worker" "$WORK/report-img2.md"; then bad "map changed leaves out the unrelated workload"; else pass "map changed leaves out the unrelated workload"; fi
 
+# 14. A changed resource names what changed in it, on its map node (3 at most) and in its dyff summary.
+cat > "$WORK/areas-base.jsonl" <<'EOF2'
+{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"api"},"spec":{"replicas":1,"template":{"metadata":{"labels":{"app":"api"}},"spec":{"containers":[{"name":"api","image":"ghcr.io/example/app/api:1","env":[{"name":"A","value":"1"}],"readinessProbe":{"httpGet":{"path":"/healthz","port":8080}}}]}}}}
+{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"cfg"},"data":{"a":"1"}}
+EOF2
+cat > "$WORK/areas-head.jsonl" <<'EOF2'
+{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"api"},"spec":{"replicas":2,"template":{"metadata":{"labels":{"app":"api"}},"spec":{"containers":[{"name":"api","image":"ghcr.io/example/app/api:2","env":[{"name":"B","value":"2"},{"name":"A","value":"1"}],"readinessProbe":{"httpGet":{"path":"/ready","port":8080}}}],"tolerations":[{"key":"k","operator":"Exists"}]}}}}
+{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"cfg"},"data":{"a":"2"}}
+EOF2
+python3 "$SCRIPTS/manifest-report.py" app.yaml "$WORK/areas-base.jsonl" "$WORK/areas-head.jsonl" > "$WORK/report-areas.md"
+expect_grep "node lists 3 areas and the rest as +N" 'api:2<br/><i>replicas, image, env +2</i>"\]:::changed' "$WORK/report-areas.md"
+expect_grep "dyff summary lists every area" '<summary><b>changed</b> Deployment/api: replicas, image, env, probes, scheduling</summary>' "$WORK/report-areas.md"
+expect_grep "top-level field as the area" '<summary><b>changed</b> ConfigMap/cfg: data</summary>' "$WORK/report-areas.md"
+expect_grep "Ingress rules area" '<summary><b>changed</b> app.yaml → Ingress/app: rules</summary>' "$WORK/report.md"
+expect_grep "dyff summary names its render" '<summary><b>changed</b> preview/app.yaml → Ingress/app: rules</summary>' "$WORK/report.md"
+
 exit "$fail"
