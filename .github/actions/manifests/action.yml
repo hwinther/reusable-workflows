@@ -10,7 +10,8 @@ description: |
                 job summary and a sticky PR comment: a change summary and a Mermaid resource map
                 per render, plus a collapsible dyff per changed resource. A render is a
                 kustomize directory or a Helm chart (`helm:<chart-dir>`). An unchanged
-                render's map is folded; `image_sources` adds the Dockerfile changes that the
+                render's map is folded, a changed resource names what changed in it (image,
+                env, probes, ...), and `image_sources` adds the Dockerfile changes that the
                 placeholder image tags hide.
 
   Runs inline in the caller's job, so the cosign certificate identity is the CALLER's workflow

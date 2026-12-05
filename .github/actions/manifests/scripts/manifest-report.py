@@ -19,7 +19,9 @@ resources and their direct neighbours, and folds renders without a change into o
 whole-cluster renders with hundreds of objects. --note is a footer line. --helm true templates
 each changed HelmRelease's chart at both sides (helm_render.py) and reports that too.
 
-Under --map all a render without a change keeps its one-line summary and folds its map.
+Under --map all a render without a change keeps its one-line summary and folds its map. A
+changed resource names what changed in it (image, env, probes, ...; change_areas()) on its map
+node and in its dyff's summary line.
 
 --image-sources lists the files each image is built from, one `<image>=<path>[,<path>...]` per
 line (paths relative to --base-root and --head-root, the base and head checkouts). The renders
@@ -371,6 +373,103 @@ def image_sources_section(changes):
     return "\n".join(lines) + "\n", details
 
 
+# Container fields, grouped under the names a reviewer scans for.
+CONTAINER_AREAS = {
+    "image": "image",
+    "env": "env",
+    "envFrom": "env",
+    "livenessProbe": "probes",
+    "readinessProbe": "probes",
+    "startupProbe": "probes",
+    "resources": "resources",
+    "securityContext": "securityContext",
+    "volumeMounts": "volumes",
+    "ports": "ports",
+    "command": "command",
+    "args": "command",
+}
+POD_AREAS = {
+    "volumes": "volumes",
+    "securityContext": "securityContext",
+    "serviceAccountName": "serviceAccount",
+    "nodeSelector": "scheduling",
+    "affinity": "scheduling",
+    "tolerations": "scheduling",
+    "topologySpreadConstraints": "scheduling",
+    "priorityClassName": "scheduling",
+}
+# Shown on a map node; the dyff summary line lists all of them.
+MAX_NODE_AREAS = 3
+
+
+def changed_paths(a, b, path=()):
+    """Paths (tuples of keys) where a and b differ. A list of named items (containers, env,
+    volumes, ports) is matched by name, so a reorder or an added item lands on that item."""
+    if a == b:
+        return
+    if isinstance(a, dict) and isinstance(b, dict):
+        for k in list(a) + [k for k in b if k not in a]:
+            yield from changed_paths(a.get(k), b.get(k), path + (k,))
+        return
+    named = (
+        isinstance(a, list)
+        and isinstance(b, list)
+        and all(isinstance(i, dict) and "name" in i for i in a + b)
+    )
+    if named:
+        old = {i["name"]: i for i in a}
+        new = {i["name"]: i for i in b}
+        for name in list(old) + [n for n in new if n not in old]:
+            yield from changed_paths(old.get(name), new.get(name), path + (name,))
+        return
+    yield path
+
+
+def pod_spec_path(kind):
+    if kind == "CronJob":
+        return ("spec", "jobTemplate", "spec", "template", "spec")
+    return ("spec", "template", "spec") if kind in WORKLOADS else None
+
+
+def area(kind, path):
+    """The reviewer-facing name for one changed path: a group (image, env, probes, scheduling,
+    ...) inside a pod template, else the field under spec, else the top-level field."""
+    if not path:
+        return kind
+    for i, part in enumerate(path):
+        # The object's own metadata, or a pod template's.
+        if part == "metadata" and (i == 0 or path[i - 1] == "template"):
+            field = path[i + 1] if len(path) > i + 1 else "metadata"
+            return field if field in ("labels", "annotations") else f"metadata.{field}"
+    pod = pod_spec_path(kind)
+    if pod and path[: len(pod)] == pod:
+        rest = path[len(pod) :]
+        if not rest:
+            return "pod"
+        if rest[0] in ("containers", "initContainers"):
+            return CONTAINER_AREAS.get(rest[2], rest[2]) if len(rest) > 2 else "containers"
+        return POD_AREAS.get(rest[0], rest[0])
+    if path[0] == "spec" and len(path) > 1:
+        return path[1]
+    return path[0]
+
+
+def change_areas(kind, old, new):
+    """What changed in a resource, in first-seen order: ['image', 'env', 'replicas']."""
+    out = []
+    for path in changed_paths(old, new):
+        name = area(kind, path)
+        if name not in out:
+            out.append(name)
+    return out
+
+
+def areas_text(areas, limit=None):
+    if limit and len(areas) > limit:
+        return ", ".join(areas[:limit]) + f" +{len(areas) - limit}"
+    return ", ".join(areas)
+
+
 def label(text):
     return text.replace('"', "#quot;")
 
@@ -379,8 +478,9 @@ def short_image(image):
     return image.split("@")[0].rsplit("/", 1)[-1]
 
 
-def node_text(k, obj, rebuilt=False):
-    """The resource key plus what a reviewer looks for first: images, chart version, path."""
+def node_text(k, obj, rebuilt=False, areas=()):
+    """The resource key plus what a reviewer looks for first: images, chart version, path, and
+    for a changed resource what changed in it."""
     lines = [k]
     lines += [
         short_image(c["image"])
@@ -400,6 +500,8 @@ def node_text(k, obj, rebuilt=False):
                 break
         if obj["kind"] == "Kustomization" and spec.get("path"):
             lines.append(spec["path"])
+    if areas:
+        lines.append(f"<i>{areas_text(areas, MAX_NODE_AREAS)}</i>")
     if rebuilt:
         lines.append("<i>image source changed</i>")
     return "<br/>".join(lines)
@@ -427,7 +529,12 @@ def mermaid(base, head, status, scope="all", rebuilt=frozenset()):
     ids = {k: f"n{i}" for i, k in enumerate(sorted(shown))}
     lines = ["```mermaid", "graph LR"]
     for k in sorted(shown):
-        text = node_text(k, shown[k], k in rebuilt)
+        areas = (
+            change_areas(shown[k]["kind"], base[k], head[k])
+            if status[k] == "changed"
+            else ()
+        )
+        text = node_text(k, shown[k], k in rebuilt, areas)
         lines.append(f'  {ids[k]}["{label(text)}"]:::{status[k]}')
     for target in externals:
         ids[target] = f"x{len(ids)}"
@@ -516,14 +623,18 @@ def resource_details(base, head, status, tmp, prefix=""):
         (k for k in status if status[k] in DIFFED),
         key=lambda k: (DIFFED.index(status[k]), k),
     ):
+        summary = f"<b>{status[k]}</b> {prefix}{k}"
         if status[k] == "changed":
             body = f"```diff\n{dyff(base[k], head[k], tmp)}\n```"
+            areas = change_areas(head[k]["kind"], base[k], head[k])
+            if areas:
+                summary += f": {areas_text(areas)}"
         elif status[k] == "added":
             body = as_yaml(head[k])
         else:
             body = "Pruned by Flux when this version is applied."
         details.append(
-            f"<details><summary><b>{status[k]}</b> {prefix}{k}</summary>\n\n{body}\n\n</details>"
+            f"<details><summary>{summary}</summary>\n\n{body}\n\n</details>"
         )
     return details
 
