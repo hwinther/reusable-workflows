@@ -211,6 +211,13 @@ on:
         type: string
         description: 'Colours of the line coverage in the PR report, "red green": below red is 🔴, below green 🟡, else 🟢.'
         default: "40 80"
+      dotnet_coverage_file_filters:
+        required: false
+        type: string
+        description: >-
+          ReportGenerator -filefilters for the .NET coverage. The default leaves out source-generated
+          code (paths under obj/ and *.g.cs files); "" counts every file.
+        default: '-*/obj/*;-*\obj\*;-*.g.cs'
       pr_report_enabled:
         required: false
         type: boolean
@@ -514,6 +521,7 @@ jobs:
         uses: hwinther/reusable-workflows/.github/actions/dotnet-build@v2
         with:
           coverage_thresholds: ${{ inputs.coverage_thresholds }}
+          coverage_file_filters: ${{ inputs.dotnet_coverage_file_filters }}
           dotnet_version: ${{ inputs.dotnet_version }}
           working_directory: ${{ inputs.dotnet_working_directory }}
           solution_file: ${{ inputs.dotnet_solution_file }}

@@ -54,6 +54,8 @@ jobs:
         run: bash ./scripts/build-summary.test.sh
       - name: Run _coverage-report-section tests
         run: bash ./scripts/coverage-report-section.test.sh
+      - name: Run dotnet-build coverage-table tests
+        run: bash ./scripts/coverage-table.test.sh
       - name: Run _format-detect tests
         run: bash ./scripts/format-detect.test.sh
       - name: Run badges tests
