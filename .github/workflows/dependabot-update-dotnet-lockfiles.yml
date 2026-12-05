@@ -15,7 +15,13 @@ name: "Update dotnet lockfiles in Dependabot PRs (reusable)"
 # main-only environment; pull_request_target runs on the base branch, so the policy lets it in)
 # or the WORKFLOW_TOKEN PAT.
 #
-# The job runs `dotnet restore` on the PR's code (MSBuild props/targets) while holding that token.
+# Two jobs, so no token that can push is ever in the job that runs the PR's code:
+# - restore: `dotnet restore` on the PR head (MSBuild props/targets from the PR and its packages run
+#   here) with the read-only GITHUB_TOKEN, no persisted credentials and no App key. Uploads only the
+#   changed packages.lock.json files.
+# - push: a fresh checkout of the PR branch (no build). Checks the files (only packages.lock.json
+#   paths, regular files, valid JSON) and that the branch still points at the restored commit, then
+#   mints the push token and commits only those files, with git hooks off.
 # Only Dependabot-authored PRs get here, and only people with write access can push to their
 # branches; the App token is scoped to this repository and Contents: write.
 
@@ -94,11 +100,10 @@ on:
         description: "Auth token for the NuGet feeds (NUGET_AUTH_TOKEN for setup-dotnet and --password on the extra source). Empty = GITHUB_TOKEN."
 
 jobs:
-  update-lockfiles:
+  restore:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-    environment: ${{ inputs.environment }}
     if: >-
       github.event.pull_request.user.login == 'dependabot[bot]' &&
       (
@@ -106,24 +111,15 @@ jobs:
         (github.event.action == 'synchronize' &&
           contains(join(github.event.pull_request.labels.*.name, ','), inputs.label))
       )
+    outputs:
+      changed: ${{ steps.collect.outputs.changed }}
+      artifact: ${{ steps.collect.outputs.artifact }}
     steps:
-      - name: Mint GitHub App token for the push
-        id: app-token
-        if: inputs.app_client_id
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
-        with:
-          client-id: ${{ inputs.app_client_id }}
-          private-key: ${{ secrets.app_private_key }}
-          owner: ${{ github.repository_owner }}
-          repositories: ${{ github.event.repository.name }}
-          permission-contents: write
-
-      - name: Checkout ${{ github.head_ref }}
+      - name: Checkout the PR head (${{ github.event.pull_request.head.sha }})
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.head_ref }}
-          token: ${{ steps.app-token.outputs.token || secrets.WORKFLOW_TOKEN }}
-          persist-credentials: true # zizmor: ignore[artipacked] -- pushes the refreshed lockfiles back to the PR branch
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
 
       - name: Setup .NET
         uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
@@ -143,16 +139,10 @@ jobs:
           nuget_auth_token: ${{ secrets.nuget_auth_token != '' && secrets.nuget_auth_token || secrets.GITHUB_TOKEN }}
           working_directory: ${{ inputs.solution_path || '.' }}
 
-      - name: Setup git user
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-
-      - name: Update lockfiles
+      - name: Restore
         env:
           SOLUTION_PATH: ${{ inputs.solution_path }}
           SOLUTION_NAME: ${{ inputs.solution_name }}
-          COMMIT_MESSAGE: ${{ inputs.commit_message }}
         run: |
           set -euo pipefail
           if [ -n "$SOLUTION_NAME" ]; then
@@ -170,15 +160,113 @@ jobs:
             (cd "$dir" && dotnet restore "$(basename "$sln")")
             echo "::endgroup::"
           done
-          # setup-dotnet's source-url and the extra-source step edit or write a nuget.config; only the
-          # lockfiles go back. Tracked ones are reset; untracked ones aren't committed by `commit -a`.
-          { git diff --name-only | grep -iE '(^|/)nuget\.config$' || true; } | while read -r f; do git checkout HEAD -- "$f"; done
-          git status
-          if git diff --quiet; then
+
+      - name: Collect changed lockfiles
+        id: collect
+        env:
+          ARTIFACT: dotnet-lockfiles-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/lockfiles"
+          mkdir -p "$out"
+          # Changed tracked lockfiles plus new ones; anything else restore touched (nuget.config) stays behind.
+          { git diff --name-only -- '*packages.lock.json'
+            git ls-files --others --exclude-standard -- '*packages.lock.json'; } | sort -u > "$RUNNER_TEMP/lockfiles.txt"
+          if [ ! -s "$RUNNER_TEMP/lockfiles.txt" ]; then
+            echo "No lockfile changes"
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          while IFS= read -r f; do
+            echo "$f"
+            mkdir -p "$out/$(dirname "$f")"
+            cp -- "$f" "$out/$f"
+          done < "$RUNNER_TEMP/lockfiles.txt"
+          { echo "changed=true"; echo "artifact=$ARTIFACT"; } >> "$GITHUB_OUTPUT"
+
+      - name: Upload lockfiles
+        if: steps.collect.outputs.changed == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.collect.outputs.artifact }}
+          path: ${{ runner.temp }}/lockfiles/
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 1
+
+  push:
+    needs: restore
+    if: needs.restore.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    environment: ${{ inputs.environment }}
+    steps:
+      - name: Download lockfiles
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.restore.outputs.artifact }}
+          path: ${{ runner.temp }}/lockfiles
+
+      - name: Check the lockfiles
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/lockfiles"
+          # They come from a job that ran the PR's code: accept only regular packages.lock.json files.
+          bad=$(find . -mindepth 1 ! -type d ! \( -type f -name packages.lock.json \) -print)
+          if [ -n "$bad" ]; then
+            echo "::error::Unexpected entries in the lockfile artifact:"
+            echo "$bad"
+            exit 1
+          fi
+          find . -type f -print0 | while IFS= read -r -d '' f; do
+            case "$f" in */../*|*/./*) echo "::error::Bad path: $f"; exit 1 ;; esac
+            if [ "$(stat -c %s "$f")" -gt 10485760 ]; then echo "::error::Too large: $f"; exit 1; fi
+            jq empty "$f" || { echo "::error::Not valid JSON: $f"; exit 1; }
+          done
+
+      - name: Mint GitHub App token for the push
+        id: app-token
+        if: inputs.app_client_id
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ inputs.app_client_id }}
+          private-key: ${{ secrets.app_private_key }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write
+
+      - name: Checkout ${{ github.head_ref }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.head_ref }}
+          token: ${{ steps.app-token.outputs.token || secrets.WORKFLOW_TOKEN }}
+          persist-credentials: true # zizmor: ignore[artipacked] -- pushes the refreshed lockfiles back to the PR branch; no PR code runs in this job
+
+      - name: Commit and push
+        env:
+          COMMIT_MESSAGE: ${{ inputs.commit_message }}
+          RESTORED_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$(git rev-parse HEAD)" != "$RESTORED_SHA" ]; then
+            echo "::notice::The branch moved past $RESTORED_SHA; the run for the new commit refreshes the lockfiles."
+            exit 0
+          fi
+          src="$RUNNER_TEMP/lockfiles"
+          mapfile -d '' files < <(cd "$src" && find . -type f -printf '%P\0')
+          for f in "${files[@]}"; do
+            mkdir -p "$(dirname "$f")"
+            cp -- "$src/$f" "$f"
+          done
+          git add -- "${files[@]}"
+          if git diff --cached --quiet; then
             echo "No lockfile changes"
             exit 0
-          else
-            echo "Add and commit changes"
-            git commit -a -m "$COMMIT_MESSAGE"
-            git push
           fi
+          git diff --cached --stat
+          git -c core.hooksPath=/dev/null \
+            -c user.name="github-actions[bot]" \
+            -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit -m "$COMMIT_MESSAGE"
+          git -c core.hooksPath=/dev/null push
