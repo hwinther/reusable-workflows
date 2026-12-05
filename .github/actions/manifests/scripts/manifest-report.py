@@ -2,7 +2,8 @@
 """Builds the Markdown review report for a rendered manifest change.
 
     manifest-report.py [--run-url URL] [--marker KEY] [--map all|changed] [--note TEXT]
-                       [--helm true|false] NAME BASE.jsonl HEAD.jsonl [NAME BASE HEAD ...]
+                       [--helm true|false] [--image-sources SPEC --base-root DIR --head-root DIR]
+                       NAME BASE.jsonl HEAD.jsonl [NAME BASE HEAD ...]
 
 One section per render, headed by NAME when there is more than one. Inputs are rendered
 manifests as one JSON document per line (`yq -o=json -I=0 '.'`). Each section has a change
@@ -17,7 +18,21 @@ visible too. dyff must be on PATH.
 resources and their direct neighbours, and folds renders without a change into one line, for
 whole-cluster renders with hundreds of objects. --note is a footer line. --helm true templates
 each changed HelmRelease's chart at both sides (helm_render.py) and reports that too.
+
+Under --map all a render without a change keeps its one-line summary and folds its map.
+
+--image-sources lists the files each image is built from, one `<image>=<path>[,<path>...]` per
+line (paths relative to --base-root and --head-root, the base and head checkouts). The renders
+only carry placeholder image tags, so a new base image or a changed Dockerfile would otherwise
+show as "no change". Each image whose files differ gets an "Image sources" entry: a table of the
+`FROM` changes per stage of every Dockerfile, plus a collapsible diff per file. Workloads that
+run the image show as "image source changed" in the summary and the map. The image matches a
+container's image without tag or digest, exactly or as its last path segments (`api` matches
+`ghcr.io/owner/app/api:1.0`).
 """
+
+import difflib
+import re
 
 import json
 import shutil
@@ -202,6 +217,160 @@ def edges(objs):
     return out
 
 
+# Summary wording and map style per status. `rebuilt` is a resource whose render didn't change
+# but whose image is built from files that did (--image-sources).
+STATUSES = {
+    "changed": "changed",
+    "added": "added",
+    "removed": "removed",
+    "rebuilt": "image source changed",
+    "unchanged": "unchanged",
+}
+DIFFED = ("changed", "added", "removed")
+
+
+def image_repo(ref):
+    """The image without digest or tag: ghcr.io/owner/app/api:1.0@sha256:... -> ghcr.io/owner/app/api."""
+    ref = ref.split("@", 1)[0]
+    slash = ref.rfind("/")
+    colon = ref.rfind(":")
+    return ref[:colon] if colon > slash else ref
+
+
+def image_matches(key, ref):
+    repo = image_repo(ref)
+    return repo == key or repo.endswith("/" + key)
+
+
+def images(obj):
+    pod = pod_template(obj).get("spec", {})
+    return [
+        c["image"]
+        for c in pod.get("initContainers", []) + pod.get("containers", [])
+        if "image" in c
+    ]
+
+
+def uses_any(obj, keys):
+    return any(image_matches(k, ref) for k in keys for ref in images(obj))
+
+
+def parse_image_sources(spec):
+    sources = []
+    for line in spec.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        image, sep, paths = line.partition("=")
+        paths = [p.strip() for p in paths.split(",") if p.strip()]
+        if not sep or not image.strip() or not paths:
+            sys.exit(
+                f"--image-sources: expected <image>=<path>[,<path>...], got '{line}'"
+            )
+        sources.append((image.strip(), paths))
+    return sources
+
+
+def is_dockerfile(path):
+    name = Path(path).name.lower()
+    return "dockerfile" in name or "containerfile" in name
+
+
+ARG_REF = re.compile(r"\$\{(\w+)(?::?[-+]([^}]*))?\}|\$(\w+)")
+
+
+def from_lines(text):
+    """[(stage, image)] for each stage of a Dockerfile, with the global ARG defaults (ARGs
+    before the first FROM) substituted. A stage is named by its `AS` alias or `#<index>`. A FROM
+    that builds on an earlier stage is left out: its base image is reported with that stage."""
+    text = re.sub(r"\\\r?\n", " ", text)
+    args, stages, names = {}, [], set()
+    for line in text.splitlines():
+        words = line.split()
+        if not words:
+            continue
+        op = words[0].upper()
+        if op == "ARG" and not stages and len(words) > 1:
+            name, _, value = words[1].partition("=")
+            args[name] = value.strip("\"'")
+        elif op == "FROM":
+            rest = [w for w in words[1:] if not w.startswith("--")]
+            if not rest:
+                continue
+            image = ARG_REF.sub(
+                lambda m: args.get(m.group(1) or m.group(3), m.group(2) or ""), rest[0]
+            )
+            stage = (
+                rest[2]
+                if len(rest) > 2 and rest[1].upper() == "AS"
+                else f"#{len(stages)}"
+            )
+            stages.append(stage)
+            names.add(stage.lower())
+            if image.lower() in names - {stage.lower()}:
+                continue
+            yield stage, image
+
+
+def read_or_empty(path):
+    return path.read_text(encoding="utf-8") if path.is_file() else ""
+
+
+def image_source_changes(sources, base_root, head_root):
+    """[(image, rows, diffs)] for each image whose source files differ between base and head.
+    rows: (path, stage, base image, head image) per changed FROM; diffs: (path, unified diff)."""
+    out = []
+    for image, paths in sources:
+        rows, diffs = [], []
+        for path in paths:
+            old, new = (read_or_empty(Path(root, path)) for root in (base_root, head_root))
+            if old == new:
+                continue
+            if is_dockerfile(path):
+                a = dict(from_lines(old))
+                b = dict(from_lines(new))
+                for stage in list(a) + [s for s in b if s not in a]:
+                    if a.get(stage) != b.get(stage):
+                        rows.append((path, stage, a.get(stage), b.get(stage)))
+            diff = difflib.unified_diff(
+                old.splitlines(keepends=True),
+                new.splitlines(keepends=True),
+                f"a/{path}",
+                f"b/{path}",
+            )
+            diffs.append((path, "".join(diff).rstrip("\n")))
+        if diffs:
+            out.append((image, rows, diffs))
+    return out
+
+
+def image_sources_section(changes):
+    """The report section for the image sources that changed, and its per-file diffs."""
+    lines, details = ["#### Image sources", ""], []
+    for image, rows, diffs in changes:
+        files = ", ".join(f"`{p}`" for p, _ in diffs)
+        if rows:
+            lines += [
+                f"`{image}` ({files}):",
+                "",
+                "| File | Stage | Base | Head |",
+                "| --- | --- | --- | --- |",
+            ]
+            for path, stage, old, new in rows:
+                old, new = (f"`{i}`" if i else "_none_" for i in (old, new))
+                lines.append(f"| `{path}` | `{stage}` | {old} | {new} |")
+            lines.append("")
+        else:
+            lines += [f"`{image}`: {files} changed; the base images are the same.", ""]
+        for path, diff in diffs:
+            fence = "````" if "```" in diff else "```"
+            details.append(
+                f"<details><summary><b>image source</b> {image} → {path}</summary>\n\n"
+                f"{fence}diff\n{diff}\n{fence}\n\n</details>"
+            )
+    return "\n".join(lines) + "\n", details
+
+
 def label(text):
     return text.replace('"', "#quot;")
 
@@ -210,7 +379,7 @@ def short_image(image):
     return image.split("@")[0].rsplit("/", 1)[-1]
 
 
-def node_text(k, obj):
+def node_text(k, obj, rebuilt=False):
     """The resource key plus what a reviewer looks for first: images, chart version, path."""
     lines = [k]
     lines += [
@@ -231,10 +400,12 @@ def node_text(k, obj):
                 break
         if obj["kind"] == "Kustomization" and spec.get("path"):
             lines.append(spec["path"])
+    if rebuilt:
+        lines.append("<i>image source changed</i>")
     return "<br/>".join(lines)
 
 
-def mermaid(base, head, status, scope="all"):
+def mermaid(base, head, status, scope="all", rebuilt=frozenset()):
     """The resource map, or None when there is nothing (or too much) to draw."""
     every = {**{k: base[k] for k in status if status[k] == "removed"}, **head}
     all_edges = edges(head) | {e for e in edges(base) if status.get(e[0]) == "removed"}
@@ -256,7 +427,8 @@ def mermaid(base, head, status, scope="all"):
     ids = {k: f"n{i}" for i, k in enumerate(sorted(shown))}
     lines = ["```mermaid", "graph LR"]
     for k in sorted(shown):
-        lines.append(f'  {ids[k]}["{label(node_text(k, shown[k]))}"]:::{status[k]}')
+        text = node_text(k, shown[k], k in rebuilt)
+        lines.append(f'  {ids[k]}["{label(text)}"]:::{status[k]}')
     for target in externals:
         ids[target] = f"x{len(ids)}"
         lines.append(f'  {ids[target]}(["{label(target[4:])}"]):::external')
@@ -269,6 +441,7 @@ def mermaid(base, head, status, scope="all"):
         "  classDef added fill:#d3f9d8,stroke:#2b8a3e,color:#1b4332",
         "  classDef changed fill:#fff3bf,stroke:#e67700,color:#5c3c00",
         "  classDef removed fill:#ffe3e3,stroke:#c92a2a,color:#5c0011,stroke-dasharray:4",
+        "  classDef rebuilt fill:#d0ebff,stroke:#1971c2,color:#0b2e4f",
         "  classDef unchanged fill:#f1f3f5,stroke:#868e96,color:#212529",
         "  classDef external fill:none,stroke:#868e96,color:#495057,stroke-dasharray:4",
         "```",
@@ -332,20 +505,16 @@ def classify(base, head):
 
 
 def summarize(status):
-    counts = {
-        s: sum(1 for v in status.values() if v == s)
-        for s in ("changed", "added", "removed", "unchanged")
-    }
-    summary = ", ".join(f"{n} {s}" for s, n in counts.items() if n) or "empty"
-    return summary, any(counts[s] for s in ("changed", "added", "removed"))
+    counts = {s: sum(1 for v in status.values() if v == s) for s in STATUSES}
+    summary = ", ".join(f"{n} {STATUSES[s]}" for s, n in counts.items() if n) or "empty"
+    return summary, any(n for s, n in counts.items() if s != "unchanged")
 
 
 def resource_details(base, head, status, tmp, prefix=""):
     details = []
-    order = ["changed", "added", "removed"]
     for k in sorted(
-        (k for k in status if status[k] != "unchanged"),
-        key=lambda k: (order.index(status[k]), k),
+        (k for k in status if status[k] in DIFFED),
+        key=lambda k: (DIFFED.index(status[k]), k),
     ):
         if status[k] == "changed":
             body = f"```diff\n{dyff(base[k], head[k], tmp)}\n```"
@@ -390,18 +559,26 @@ def chart_section(k, base, head, tmp):
     return lines, resource_details(old, new, status, tmp, prefix=f"{k} → ")
 
 
-def section(name, base, head, tmp, scope="all", helm=False):
+def section(name, base, head, tmp, scope="all", helm=False, rebuilt_images=()):
     """Summary + map for one render, plus its per-resource details as a separate list so the
     caller can stop adding details when the comment budget runs out. None for an unchanged
-    render under scope changed. With helm, each changed HelmRelease's chart is templated at
-    both sides and reported the same way, below the render's own map."""
+    render under scope changed; under scope all its map is folded. With helm, each changed
+    HelmRelease's chart is templated at both sides and reported the same way, below the
+    render's own map. A resource running one of rebuilt_images is `rebuilt` if its render
+    didn't change."""
     status = classify(base, head)
+    rebuilt = {k for k, o in head.items() if rebuilt_images and uses_any(o, rebuilt_images)}
+    for k in rebuilt:
+        if status[k] == "unchanged":
+            status[k] = "rebuilt"
     summary, changed = summarize(status)
     if scope == "changed" and not changed:
         return None
     lines = [f"#### `{name}`", ""] if name else []
     lines.append(f"{summary}." if changed else f"No change ({summary}).")
-    drawing = mermaid(base, head, status, scope)
+    drawing = mermaid(base, head, status, scope, rebuilt)
+    if drawing and not changed:
+        drawing = f"<details><summary>Resource map</summary>\n\n{drawing}\n\n</details>"
     if drawing:
         lines += ["", drawing]
     details = resource_details(base, head, status, tmp)
@@ -420,6 +597,7 @@ DEFAULT_NOTE = "Placeholder image tags; the release job pins tag@digest."
 def main():
     args = sys.argv[1:]
     run_url, marker, scope, note, helm = "", MARKER, "all", DEFAULT_NOTE, False
+    image_spec, base_root, head_root = "", "", ""
     while args and args[0].startswith("--"):
         if len(args) < 2:
             sys.exit(__doc__)
@@ -436,12 +614,23 @@ def main():
             note = value
         elif flag == "--helm":
             helm = value == "true"
+        elif flag == "--image-sources":
+            image_spec = value
+        elif flag == "--base-root":
+            base_root = value
+        elif flag == "--head-root":
+            head_root = value
         else:
             sys.exit(f"unknown flag {flag}")
     if not args or len(args) % 3:
         sys.exit(__doc__)
     renders = [args[i : i + 3] for i in range(0, len(args), 3)]
     named = len(renders) > 1
+    sources = parse_image_sources(image_spec)
+    if sources and not (base_root and head_root):
+        sys.exit("--image-sources needs --base-root and --head-root")
+    changes = image_source_changes(sources, base_root, head_root) if sources else []
+    rebuilt_images = [image for image, _, _ in changes]
 
     report = f"{marker}\n### Rendered manifests\n\n"
     pending = []
@@ -455,6 +644,7 @@ def main():
                 tmp,
                 scope,
                 helm,
+                rebuilt_images,
             )
             if result is None:
                 quiet.append(name)
@@ -467,6 +657,10 @@ def main():
             report += "No change in any render.\n\n"
         else:
             report += "No change: " + ", ".join(f"`{n}`" for n in quiet) + ".\n\n"
+    if changes:
+        text, details = image_sources_section(changes)
+        report += text + "\n"
+        pending.append(details)
     # Maps and summaries always go in; details fill what's left of the budget, in render order.
     left_out = 0
     for details in pending:

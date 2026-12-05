@@ -9,7 +9,9 @@ description: |
     mode: diff  renders the PR head (validated) and base (best effort) and posts a report to the
                 job summary and a sticky PR comment: a change summary and a Mermaid resource map
                 per render, plus a collapsible dyff per changed resource. A render is a
-                kustomize directory or a Helm chart (`helm:<chart-dir>`).
+                kustomize directory or a Helm chart (`helm:<chart-dir>`). An unchanged
+                render's map is folded; `image_sources` adds the Dockerfile changes that the
+                placeholder image tags hide.
 
   Runs inline in the caller's job, so the cosign certificate identity is the CALLER's workflow
   (e.g. `.../container.yml@refs/tags/v1.2.3`), not this repo; pin that in the OCIRepository's
@@ -115,6 +117,20 @@ inputs:
   helm_kube_version:
     required: false
     description: "diff: --kube-version for helm template, e.g. the cluster's 1.35.8."
+    default: ""
+  image_sources:
+    required: false
+    description: |
+      diff: the files each image is built from, one `<image>=<path>[,<path>...]` per line, paths
+      relative to the repo root. The renders carry placeholder image tags, so a new base image or
+      a changed Dockerfile shows as "no change" without this. Each image whose files differ
+      between the PR base and head gets an "Image sources" entry (the `FROM` change per stage of
+      every Dockerfile, plus a collapsible diff per file), and the workloads that run it show as
+      "image source changed". `<image>` matches a container image without tag or digest, exactly
+      or as its last path segments. Add the same files to the caller's `pull_request` paths
+      filter, or a Dockerfile-only PR won't run the diff. Example:
+        api=Dockerfile,backend/global.json
+        web=frontend/Dockerfile
     default: ""
   note:
     required: false
@@ -266,6 +282,7 @@ runs:
       NOTE: ${{ inputs.note }}
       HELM: ${{ inputs.helm }}
       HELM_KUBE_VERSION: ${{ inputs.helm_kube_version }}
+      IMAGE_SOURCES: ${{ inputs.image_sources }}
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
     run: |
       export PATH="$RUNNER_TEMP/manifests-bin:$PATH"
@@ -279,7 +296,7 @@ runs:
         yq -o=json -I=0 '.' "$head/$out" > "$head/$out.jsonl"
         args+=("$out" "$base/$out.jsonl" "$head/$out.jsonl")
       done < "$RUNNER_TEMP/manifests-renders.txt"
-      python3 "$GITHUB_ACTION_PATH/scripts/manifest-report.py" --run-url "$RUN_URL" --marker "$COMMENT_KEY" --map "$MAP" --note "$NOTE" --helm "$HELM" "${args[@]}" > "$RUNNER_TEMP/manifests-report.md"
+      python3 "$GITHUB_ACTION_PATH/scripts/manifest-report.py" --run-url "$RUN_URL" --marker "$COMMENT_KEY" --map "$MAP" --note "$NOTE" --helm "$HELM" --image-sources "$IMAGE_SOURCES" --base-root .manifests-base --head-root . "${args[@]}" > "$RUNNER_TEMP/manifests-report.md"
       cat "$RUNNER_TEMP/manifests-report.md" >> "$GITHUB_STEP_SUMMARY"
 
   - name: Keep the sticky PR comment in sync

@@ -223,6 +223,8 @@ if [ "$(grep -c 'Secret/app-secrets' "$WORK/report.md")" = 1 ]; then pass "previ
 python3 "$SCRIPTS/manifest-report.py" app.yaml "$WORK/head/app.yaml.jsonl" "$WORK/head/app.yaml.jsonl" > "$WORK/report1.md"
 if grep -q '^####' "$WORK/report1.md"; then bad "single render has no heading"; else pass "single render has no heading"; fi
 expect_grep "no-change summary" "No change (3 unchanged)." "$WORK/report1.md"
+expect_grep "unchanged map is folded" "<summary>Resource map</summary>" "$WORK/report1.md"
+if grep -q "<summary>Resource map</summary>" "$WORK/report.md"; then bad "changed map is not folded"; else pass "changed map is not folded"; fi
 
 # 9. A Helm chart render: values files in order, release name from the chart dir.
 mkdir -p chart/templates
@@ -341,5 +343,50 @@ EOF
 python3 "$SCRIPTS/manifest-report.py" app.yaml "$WORK/vault-base.jsonl" "$WORK/vault-head.jsonl" > "$WORK/report-vault.md"
 expect_grep "vault auth.kubernetes -> ServiceAccount" 'n0 -->|"logs in as"| n1' "$WORK/report-vault.md"
 expect_grep "vault service account node" 'n1\["ServiceAccount/app/openbao-reader"\]' "$WORK/report-vault.md"
+
+# 12. Image sources: a new base image in the Dockerfile marks the workload that runs the image,
+# though the render (placeholder tags) is the same on both sides.
+mkdir -p "$WORK/src-base/backend" "$WORK/src-head/backend"
+cat > "$WORK/src-base/Dockerfile" <<'EOF2'
+ARG SDK=10.0
+FROM --platform=$BUILDPLATFORM mcr.microsoft.com/dotnet/sdk:${SDK} AS backend
+RUN dotnet publish
+FROM backend AS publish
+FROM mcr.microsoft.com/dotnet/aspnet:10.0-noble-chiseled-extra \
+  AS final
+COPY --from=publish /app /app
+EOF2
+sed -e 's/SDK=10.0/SDK=11.0/' -e 's/10.0-noble-chiseled-extra/11.0-resolute-chiseled-extra/' \
+  "$WORK/src-base/Dockerfile" > "$WORK/src-head/Dockerfile"
+printf '{ "sdk": { "version": "10.0.100" } }\n' > "$WORK/src-base/backend/global.json"
+cp "$WORK/src-base/backend/global.json" "$WORK/src-head/backend/global.json"
+cat > "$WORK/img.jsonl" <<'EOF2'
+{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"api"},"spec":{"template":{"metadata":{"labels":{"app":"api"}},"spec":{"containers":[{"name":"api","image":"ghcr.io/example/app/api:0.0.0-dev"}]}}}}
+{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"worker"},"spec":{"template":{"metadata":{"labels":{"app":"worker"}},"spec":{"containers":[{"name":"worker","image":"ghcr.io/example/app/worker:0.0.0-dev"}]}}}}
+EOF2
+python3 "$SCRIPTS/manifest-report.py" \
+  --image-sources $'api=Dockerfile,backend/global.json\nworker=worker/Dockerfile' \
+  --base-root "$WORK/src-base" --head-root "$WORK/src-head" \
+  app.yaml "$WORK/img.jsonl" "$WORK/img.jsonl" > "$WORK/report-img.md"
+expect_grep "image source summary" "1 image source changed, 1 unchanged." "$WORK/report-img.md"
+expect_grep "rebuilt workload class" 'Deployment/api<br/>api:0.0.0-dev<br/><i>image source changed</i>"\]:::rebuilt' "$WORK/report-img.md"
+expect_grep "other workload unchanged" 'Deployment/worker<br/>worker:0.0.0-dev"\]:::unchanged' "$WORK/report-img.md"
+expect_grep "ARG default substituted" '| `Dockerfile` | `backend` | `mcr.microsoft.com/dotnet/sdk:10.0` | `mcr.microsoft.com/dotnet/sdk:11.0` |' "$WORK/report-img.md"
+expect_grep "continued FROM line" '| `Dockerfile` | `final` | `mcr.microsoft.com/dotnet/aspnet:10.0-noble-chiseled-extra` | `mcr.microsoft.com/dotnet/aspnet:11.0-resolute-chiseled-extra` |' "$WORK/report-img.md"
+if grep -q '`publish`' "$WORK/report-img.md"; then bad "stage built on a stage is left out"; else pass "stage built on a stage is left out"; fi
+expect_grep "Dockerfile diff detail" "<b>image source</b> api → Dockerfile" "$WORK/report-img.md"
+if grep -q "global.json" "$WORK/report-img.md"; then bad "unchanged source file not listed"; else pass "unchanged source file not listed"; fi
+if grep -q "<summary>Resource map</summary>" "$WORK/report-img.md"; then bad "map with a rebuilt workload is not folded"; else pass "map with a rebuilt workload is not folded"; fi
+
+# 13. Image sources with only a non-FROM change, under --map changed.
+printf 'RUN echo extra\n' >> "$WORK/src-head/backend/global.json"
+cp "$WORK/src-base/Dockerfile" "$WORK/src-head/Dockerfile"
+python3 "$SCRIPTS/manifest-report.py" --map changed \
+  --image-sources 'api=Dockerfile,backend/global.json' \
+  --base-root "$WORK/src-base" --head-root "$WORK/src-head" \
+  app.yaml "$WORK/img.jsonl" "$WORK/img.jsonl" > "$WORK/report-img2.md"
+expect_grep "same base images" '`api`: `backend/global.json` changed; the base images are the same.' "$WORK/report-img2.md"
+if grep -q "No change in any render" "$WORK/report-img2.md"; then bad "rebuilt render is not folded under map changed"; else pass "rebuilt render is not folded under map changed"; fi
+if grep -q "Deployment/worker" "$WORK/report-img2.md"; then bad "map changed leaves out the unrelated workload"; else pass "map changed leaves out the unrelated workload"; fi
 
 exit "$fail"
