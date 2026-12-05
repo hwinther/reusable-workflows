@@ -132,6 +132,15 @@ inputs:
         api=Dockerfile,backend/global.json
         web=frontend/Dockerfile
     default: ""
+  image_sources_file:
+    required: false
+    description: |
+      diff: path (relative to the workspace) of a file with the `image_sources` lines instead;
+      blank lines and `#` comments are ignored. When set it wins over `image_sources`. Unlike
+      `renders_file`, a missing file is not an error (no image sources), so one synced workflow
+      can name it for every repo, e.g. `.github/manifest-image-sources.txt`. The PR head's file
+      is used.
+    default: ""
   note:
     required: false
     description: "diff: footer line of the report."
@@ -283,11 +292,20 @@ runs:
       HELM: ${{ inputs.helm }}
       HELM_KUBE_VERSION: ${{ inputs.helm_kube_version }}
       IMAGE_SOURCES: ${{ inputs.image_sources }}
+      IMAGE_SOURCES_FILE: ${{ inputs.image_sources_file }}
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
     run: |
       export PATH="$RUNNER_TEMP/manifests-bin:$PATH"
       head="$RUNNER_TEMP/manifests-head"
       base="$RUNNER_TEMP/manifests-base"
+      if [ -n "$IMAGE_SOURCES_FILE" ]; then
+        IMAGE_SOURCES=""
+        if [ -f "$IMAGE_SOURCES_FILE" ]; then
+          IMAGE_SOURCES="$(cat "$IMAGE_SOURCES_FILE")"
+        else
+          echo "No $IMAGE_SOURCES_FILE; the report has no image sources."
+        fi
+      fi
       args=()
       while IFS= read -r out; do
         mkdir -p "$(dirname "$base/$out")"
