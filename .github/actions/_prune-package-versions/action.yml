@@ -150,18 +150,31 @@ runs:
         fi
 
         delete_version() {
-          local pkg="$1" id="$2" enc
+          local pkg="$1" id="$2" enc attempt
           enc=$(jq -rn --arg s "$pkg" '$s|@uri')
           if [ "$DRY_RUN" = "true" ]; then
             echo "    DRY-RUN: would DELETE id=$id"
             return 0
           fi
-          if ! gh api -X DELETE "/users/$OWNER/packages/$PACKAGE_TYPE/$enc/versions/$id" 2>/tmp/del.err; then
-            echo "    ERROR deleting id=$id:" >&2
-            cat /tmp/del.err >&2
-            return 1
-          fi
-          echo "    DELETED id=$id"
+          # GitHub answers the odd DELETE with a 5xx (502 seen on 2026-12-06), so retry those twice with a
+          # backoff. A 5xx can still have deleted the version, so a 404 on a retry counts as deleted.
+          for attempt in 1 2 3; do
+            if gh api -X DELETE "/users/$OWNER/packages/$PACKAGE_TYPE/$enc/versions/$id" >/dev/null 2>/tmp/del.err; then
+              echo "    DELETED id=$id"
+              return 0
+            fi
+            if [ "$attempt" -gt 1 ] && grep -q 'HTTP 404' /tmp/del.err; then
+              echo "    DELETED id=$id (gone after the earlier 5xx)"
+              return 0
+            fi
+            grep -q 'HTTP 5[0-9][0-9]' /tmp/del.err || break
+            [ "$attempt" -lt 3 ] || break
+            echo "    RETRY id=$id after: $(tr '\n' ' ' < /tmp/del.err)" >&2
+            sleep $((attempt * 5))
+          done
+          echo "    ERROR deleting id=$id:" >&2
+          cat /tmp/del.err >&2
+          return 1
         }
 
         TOTAL_KEEP=0
