@@ -684,14 +684,20 @@ jobs:
             fi
           else
             passed=$(jq -r '.stats.expected // 0' "$REPORT_JSON")
+            # test.fail(): a test that fails as declared has status "expected", so Playwright counts
+            # it in stats.expected. Count those apart so they are not reported as passed.
+            expected_fail=$(jq -r '[ .suites[]? | recurse(.suites[]?) | .specs[]? | .tests[]?
+                | select(.expectedStatus == "failed" and .status == "expected") ] | length' "$REPORT_JSON")
+            passed=$((passed - expected_fail))
             failed=$(jq -r '.stats.unexpected // 0' "$REPORT_JSON")
             flaky=$(jq -r '.stats.flaky // 0' "$REPORT_JSON")
             skipped=$(jq -r '.stats.skipped // 0' "$REPORT_JSON")
             duration_ms=$(jq -r '.stats.duration // 0' "$REPORT_JSON")
             duration=$(awk -v ms="$duration_ms" 'BEGIN { s=int(ms/1000); m=int(s/60); s=s%60; printf "%dm %ds", m, s }')
-            total=$((passed + failed + flaky + skipped))
+            total=$((passed + expected_fail + failed + flaky + skipped))
             if [ "$failed" -eq 0 ]; then
               header="✅ All tests passed"
+              [ "$expected_fail" -gt 0 ] && header="${header} (${expected_fail} expected to fail)"
             else
               header="❌ ${failed} test(s) failed"
             fi
@@ -706,6 +712,7 @@ jobs:
               report_status=success
               report_summary="${passed}/${total} tests"
             fi
+            [ "$expected_fail" -gt 0 ] && report_summary="${report_summary} · ${expected_fail} expected to fail"
             [ "$skipped" -gt 0 ] && report_summary="${report_summary} (${skipped} skipped)"
             report_summary="${report_summary} · ${duration}"
             {
@@ -716,6 +723,9 @@ jobs:
               echo "| ✅ Passed | ${passed} |"
               echo "| ❌ Failed | ${failed} |"
               echo "| ⚠️ Flaky | ${flaky} |"
+              if [ "$expected_fail" -gt 0 ]; then
+                echo "| 🚧 Expected to fail (\`test.fail\`) | ${expected_fail} |"
+              fi
               echo "| ⏭️ Skipped | ${skipped} |"
               echo "| **Total** | **${total}** |"
               echo
@@ -762,7 +772,32 @@ jobs:
                     | ( [ $t.results[]?.errors[]?.message, $t.results[]?.error?.message ]
                         | map(select(. != null)) | .[0] // "" ) as $raw
                     | ( $raw | gsub("\\x1b\\[[0-9;]+m"; "") | split("\n")[0] | .[0:240] ) as $msg
-                    | "- `\($s.file // "")` — \($s.title) [\($t.projectName // "")] (\($t.status))"
+                    | ( if $t.expectedStatus == "failed" and $t.status == "unexpected"
+                        then "passed, but marked `test.fail`: remove the marker if the bug is fixed"
+                        else $t.status end ) as $label
+                    | "- `\($s.file // "")` — \($s.title) [\($t.projectName // "")] (\($label))"
+                      + ( if ($msg | length) == 0 then "" else "\n  > " + $msg end )
+                  ] | unique[]
+                ' "$REPORT_JSON"
+                echo
+                echo "</details>"
+                echo
+              fi
+              if [ "$expected_fail" -gt 0 ]; then
+                echo "<details open><summary><strong>Expected to fail (<code>test.fail</code>)</strong></summary>"
+                echo
+                # Tests that failed as declared, with the reason given to test.fail() (its "fail"
+                # annotation) and the first line of the error, so known bugs stay visible.
+                jq -r '
+                  [ .suites[] | recurse(.suites[]?) | .specs[]? as $s
+                    | $s.tests[] | select(.expectedStatus == "failed" and .status == "expected") as $t
+                    | ( [ $t.annotations[]? | select(.type == "fail") | .description ]
+                        | map(select(. != null and . != "")) | .[0] // "" ) as $reason
+                    | ( [ $t.results[]?.errors[]?.message, $t.results[]?.error?.message ]
+                        | map(select(. != null)) | .[0] // "" ) as $raw
+                    | ( $raw | gsub("\\x1b\\[[0-9;]+m"; "") | split("\n")[0] | .[0:240] ) as $msg
+                    | "- `\($s.file // "")` — \($s.title) [\($t.projectName // "")]"
+                      + ( if ($reason | length) == 0 then "" else ": " + $reason end )
                       + ( if ($msg | length) == 0 then "" else "\n  > " + $msg end )
                   ] | unique[]
                 ' "$REPORT_JSON"
