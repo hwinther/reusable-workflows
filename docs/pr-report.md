@@ -70,7 +70,8 @@ Cobertura files) and warnings; warnings alone make it ⚠️ while the build sti
 failed change detection).
 
 The e2e workflows take the same input: `playwright-e2e.yml` with `pr_report_enabled: true` adds the
-`e2e` section (tests, flaky, duration; or which compose services kept the stack down), and
+`e2e` section (tests, flaky, `test.fail` expected failures, duration; or which compose services kept
+the stack down), and
 `e2e-coverage-summary.yml` adds `coverage-frontend` (unit, e2e and combined line coverage, and how
 much e2e adds, in covered lines), both in place of their own comments.
 
