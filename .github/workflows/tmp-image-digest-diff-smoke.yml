@@ -36,6 +36,7 @@ jobs:
           REPORT: ${{ steps.diff.outputs.report }}
         run: |
           set -euo pipefail
+          printf '%s\n' "$REPORT"
           grep -q "Vulnerabilities (Grype)" <<<"$REPORT"
           if grep -q "No Grype scan" <<<"$REPORT"; then
             echo "::error::a Grype scan is missing"
