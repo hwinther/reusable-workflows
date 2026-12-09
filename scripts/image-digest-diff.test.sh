@@ -178,6 +178,50 @@ capped = idd.render_vulns(idd.load_grype(gdir / f"{D[7:]}.json"), {})
 ok("rows capped", "5 more" in capped[-2] if capped[-1] == "" else False)
 ok("no grype dir, no section", "Vulnerabilities" not in idd.render_bump(idd.Bump(old_ref, new_ref, {"f"}), old, new))
 
+# --- Python packages
+ok("python metadata", idd.parse_python_metadata("Metadata-Version: 2.1\nName: Foo_Bar.baz\nVersion: 1.2.3\n\nVersion: 9\n") == ("foo-bar-baz", "1.2.3"))
+ok("python metadata CRLF", idd.parse_python_metadata("Name: x\r\nVersion: 2\r\n\r\nbody") == ("x", "2"))
+ok("python metadata without version", idd.parse_python_metadata("Name: x\n") is None)
+ok("metadata paths", bool(idd.PY_METADATA_RE.search("usr/lib/python3.13/site-packages/torch-2.6.0.dist-info/METADATA"))
+   and bool(idd.PY_METADATA_RE.search("app/deps/foo.egg-info/PKG-INFO"))
+   and not idd.PY_METADATA_RE.search("app/torch-2.6.0.dist-info/RECORD"))
+
+sp = "usr/lib/python3/site-packages/"
+blobs = {
+    "sha256:p1": layer({sp + "a-1.dist-info/METADATA": b"Name: a\nVersion: 1\n",
+                        sp + "b-1.dist-info/METADATA": b"Name: b\nVersion: 1\n",
+                        "app/x.py": b"print()"}),
+    "sha256:p2": layer({sp + "a-2.dist-info/METADATA": b"Name: a\nVersion: 2\n"},
+                       whiteouts=[sp + ".wh.a-1.dist-info", sp + ".wh.b-1.dist-info"]),
+}
+manifest = {"layers": [{"digest": "sha256:p1", "mediaType": "x"}, {"digest": "sha256:p2", "mediaType": "x"}]}
+files = idd.read_package_files(FakeRegistry(blobs), None, manifest)
+ok("python metadata collected, directory whiteouts applied", sorted(files) == [sp + "a-2.dist-info/METADATA"])
+
+def py_image(ref, py, pkgs=None, db="dpkg"):
+    return idd.Image(ref, ref.digest, cfg_old, pkgs if pkgs is not None else {"libc6": "1"}, db, 100, py)
+
+md = idd.render_bump(idd.Bump(old_ref, new_ref, {"f"}),
+                     py_image(old_ref, {"torch": "2.6.0", "gone": "1", "same": "1"}),
+                     py_image(new_ref, {"torch": "2.15.0", "new": "1", "same": "1"}))
+ok("python counts row", "| Python packages | 3 | 3 |" in md)
+ok("os section says no changes", "**OS packages (dpkg):** no changes" in md)
+ok("python section", "**Python packages:** 1 changed, 1 added, 1 removed" in md and "| `torch` | 2.6.0 | 2.15.0 |" in md)
+ok("short table not collapsed", "<details>" not in md)
+big_old = {f"p{i}": "1" for i in range(20)}
+big_new = {f"p{i}": "2" for i in range(20)}
+md = idd.render_bump(idd.Bump(old_ref, new_ref, {"f"}), py_image(old_ref, big_old), py_image(new_ref, big_new))
+ok("long table collapsed", "<details>\n<summary><b>Python packages:</b> 20 changed, 0 added, 0 removed</summary>\n\n| Package |" in md and "</details>" in md)
+
+tag_old = idd.parse_ref_string(f"rhasspy/wyoming-whisper:3.9.1@{A}")
+tag_new = idd.parse_ref_string(f"rhasspy/wyoming-whisper:3.10.1@{B}")
+md = idd.render_bump(idd.Bump(tag_old, tag_new, {"f"}), py_image(tag_old, {"a": "1"}), py_image(tag_new, {"a": "1"}))
+ok("tag moved, no package change: not called a rebuild", "although the tag moved (3.9.1 → 3.10.1)" in md and "a rebuild" not in md)
+md = idd.render_bump(idd.Bump(old_ref, new_ref, {"f"}), py_image(old_ref, {}, {}, "none"), py_image(new_ref, {}, {}, "none"))
+ok("no metadata at all", "No apk, dpkg or Python package metadata" in md)
+md = idd.render_bump(idd.Bump(old_ref, new_ref, {"f"}), py_image(old_ref, {"a": "1"}, {}, "none"), py_image(new_ref, {"a": "2"}, {}, "none"))
+ok("python only, no OS section", "OS packages" not in md and "| `a` | 1 | 2 |" in md)
+
 print(f"{passed} passed, {failed} failed")
 sys.exit(1 if failed else 0)
 PY

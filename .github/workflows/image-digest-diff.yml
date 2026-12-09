@@ -1,7 +1,7 @@
 name: "Image digest diff"
 
 # What changed between the old and new digest of each pinned image a pull request bumps: OS packages
-# (apk/dpkg) changed, added and removed, image config changes and (with `grype_scan`, the default)
+# (apk/dpkg) and Python packages changed, added and removed, image config changes and (with `grype_scan`, the default)
 # the Grype findings each bump fixes and introduces, as a sticky PR comment. For
 # Dependabot and Renovate digest bumps, which come without a changelog. A thin wrapper around the
 # `image-digest-diff` action; see its description for how it works and what it doesn't cover.
