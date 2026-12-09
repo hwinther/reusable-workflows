@@ -1,0 +1,43 @@
+name: "TEMP image-digest-diff smoke test"
+
+# Temporary: runs the action from this branch against hwinther/proxmox#1200 (a Chainguard python digest
+# bump) with Grype on, report in the job summary only. Remove before merging.
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Image digest diff of proxmox#1200
+        id: diff
+        uses: ./.github/actions/image-digest-diff # zizmor: ignore[self-repository]
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          repository: hwinther/proxmox
+          pr_number: "1200"
+          comment: "false"
+
+      - name: Check the report
+        env:
+          REPORT: ${{ steps.diff.outputs.report }}
+        run: |
+          set -euo pipefail
+          grep -q "Vulnerabilities (Grype)" <<<"$REPORT"
+          if grep -q "No Grype scan" <<<"$REPORT"; then
+            echo "::error::a Grype scan is missing"
+            exit 1
+          fi
