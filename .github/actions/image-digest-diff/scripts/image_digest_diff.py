@@ -11,6 +11,10 @@ writes a Markdown report: packages changed, added and removed, and changes to th
 
 Only the Python standard library is used. Layers compressed with zstd need the `zstd` CLI.
 
+With --grype-dir, the report also compares Grype scans of the old and new image (JSON written by
+`grype registry:<ref> -o json` into <dir>/<digest hex>.json; --list-scan-refs lists what to scan):
+vulnerability counts per severity, and the findings this bump fixes and introduces.
+
 Pulls are anonymous, except for the registry named in REGISTRY_AUTH_HOST (default ghcr.io) when
 REGISTRY_TOKEN is set: then the token is sent as the password for the pull token, which reads private
 packages (on GitHub Actions: the job's GITHUB_TOKEN with `packages: read`).
@@ -378,7 +382,101 @@ def config_changes(old: dict, new: dict) -> list[tuple[str, str, str]]:
     return rows
 
 
-def render_bump(bump: Bump, old: Image, new: Image) -> str:
+SEVERITIES = ("Critical", "High", "Medium", "Low", "Negligible", "Unknown")
+MAX_VULN_ROWS = 25
+
+
+@dataclass(frozen=True)
+class Finding:
+    vuln: str
+    package: str
+    version: str
+    severity: str
+    fixed_in: str
+    url: str
+
+
+def load_grype(path: Path) -> dict[tuple[str, str], Finding] | None:
+    """Grype JSON findings keyed by (vulnerability, package); None when the scan is missing."""
+    if not path.is_file():
+        return None
+    try:
+        doc = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    findings: dict[tuple[str, str], Finding] = {}
+    for match in doc.get("matches") or []:
+        vuln = match.get("vulnerability") or {}
+        art = match.get("artifact") or {}
+        severity = vuln.get("severity") or "Unknown"
+        if severity not in SEVERITIES:
+            severity = "Unknown"
+        fix = vuln.get("fix") or {}
+        fixed_in = ", ".join(fix.get("versions") or []) or ("won't fix" if fix.get("state") == "wont-fix" else "—")
+        url = vuln.get("dataSource") or ""
+        key = (vuln.get("id", "?"), art.get("name", "?"))
+        findings[key] = Finding(key[0], key[1], art.get("version", "?"), severity, fixed_in, url)
+    return findings
+
+
+def severity_counts(findings: dict[tuple[str, str], Finding]) -> dict[str, int]:
+    counts = dict.fromkeys(SEVERITIES, 0)
+    for f in findings.values():
+        counts[f.severity] += 1
+    return counts
+
+
+def vuln_link(f: Finding) -> str:
+    return f"[{md(f.vuln)}]({f.url})" if f.url.startswith("https://") else f"`{md(f.vuln)}`"
+
+
+def finding_rows(findings: list[Finding], header: str, row) -> list[str]:
+    order = {s: i for i, s in enumerate(SEVERITIES)}
+    findings = sorted(findings, key=lambda f: (order[f.severity], f.package, f.vuln))
+    out = [header, "|---|---|---|---|"]
+    out += [row(f) for f in findings[:MAX_VULN_ROWS]]
+    if len(findings) > MAX_VULN_ROWS:
+        out.append(f"| … | {len(findings) - MAX_VULN_ROWS} more | | |")
+    return out + [""]
+
+
+def render_vulns(old: dict | None, new: dict | None) -> list[str]:
+    out = ["**Vulnerabilities (Grype)**", ""]
+    if old is None or new is None:
+        missing = " and ".join(n for n, v in (("old", old), ("new", new)) if v is None)
+        return out + [f"_No Grype scan of the {missing} image (see the job log)._", ""]
+    a, b = severity_counts(old), severity_counts(new)
+    shown = [s for s in SEVERITIES if a[s] or b[s]] or ["Critical", "High"]
+    out += ["| | " + " | ".join(shown) + " | Total |", "|---|" + "---|" * (len(shown) + 1)]
+    out.append("| Old | " + " | ".join(str(a[s]) for s in shown) + f" | {len(old)} |")
+    out.append("| New | " + " | ".join(str(b[s]) for s in shown) + f" | {len(new)} |")
+    out.append("")
+    fixed = [old[k] for k in old.keys() - new.keys()]
+    added = [new[k] for k in new.keys() - old.keys()]
+    if not fixed and not added:
+        return out + ["No vulnerabilities fixed or introduced by this bump.", ""]
+    if fixed:
+        out += [f"✅ **Fixed by this bump ({len(fixed)})**", ""]
+        out += finding_rows(
+            fixed,
+            "| Vulnerability | Severity | Package | Was |",
+            lambda f: f"| {vuln_link(f)} | {f.severity} | `{md(f.package)}` | {md(f.version)} |",
+        )
+    if added:
+        out += [f"⚠️ **New in this bump ({len(added)})**", ""]
+        out += finding_rows(
+            added,
+            "| Vulnerability | Severity | Package | Fixed in |",
+            lambda f: f"| {vuln_link(f)} | {f.severity} | `{md(f.package)} {md(f.version)}` | {md(f.fixed_in)} |",
+        )
+    return out
+
+
+def grype_file(grype_dir: Path, ref: ImageRef) -> Path:
+    return grype_dir / f"{ref.digest.split(':', 1)[1]}.json"
+
+
+def render_bump(bump: Bump, old: Image, new: Image, grype_dir: Path | None = None) -> str:
     title = bump.new.display + (f":{bump.new.tag}" if bump.new.tag else "")
     if bump.old.tag and bump.old.tag != bump.new.tag:
         title = f"{bump.old.display}:{bump.old.tag} → {bump.new.tag}"
@@ -423,10 +521,33 @@ def render_bump(bump: Bump, old: Image, new: Image) -> str:
         out.append("|---|---|---|")
         out.extend(f"| {md(k)} | `{md(a)}` | `{md(b)}` |" for k, a, b in cfg)
         out.append("")
+    if grype_dir is not None:
+        out += render_vulns(load_grype(grype_file(grype_dir, bump.old)), load_grype(grype_file(grype_dir, bump.new)))
     return "\n".join(out)
 
 
 REGISTRY_ARCH = "amd64"
+
+
+def list_scan_refs(bumps: list[Bump], arch: str, out: Path) -> int:
+    """Write the images to scan with Grype, skipping those over the size limit (manifests only)."""
+    lines: dict[str, str] = {}
+    with tempfile.TemporaryDirectory() as tmp:
+        registry = Registry(arch, Path(tmp))
+        for bump in bumps:
+            for ref in (bump.old, bump.new):
+                try:
+                    manifest, _ = registry.manifest(ref)
+                except Exception as err:
+                    print(f"::warning::{ref}: {err}", file=sys.stderr)
+                    continue
+                size = sum(layer.get("size", 0) for layer in manifest["layers"])
+                if size > MAX_LAYER_BYTES:
+                    print(f"skipping {ref}: {human_size(size)} compressed", file=sys.stderr)
+                    continue
+                lines[ref.digest.split(":", 1)[1]] = f"registry:{ref.display}@{ref.digest}"
+    out.write_text("".join(f"{k} {v}\n" for k, v in lines.items()))
+    return 0
 
 
 def main() -> int:
@@ -439,6 +560,12 @@ def main() -> int:
     parser.add_argument("--arch", default="amd64", help="platform architecture to compare (default: amd64)")
     parser.add_argument("--out", type=Path, help="write the Markdown report here (default: stdout)")
     parser.add_argument("--cache", type=Path, help="blob cache directory (default: a temporary directory)")
+    parser.add_argument("--grype-dir", type=Path, help="add the Grype comparison from <dir>/<digest hex>.json")
+    parser.add_argument(
+        "--list-scan-refs",
+        type=Path,
+        help="only write '<digest hex> <grype source>' per image to scan (images under the size limit) and exit",
+    )
     args = parser.parse_args()
     REGISTRY_ARCH = args.arch
 
@@ -447,6 +574,9 @@ def main() -> int:
     else:
         text = args.diff.read_text() if args.diff else sys.stdin.read()
         bumps = bumps_from_diff(text)
+
+    if args.list_scan_refs:
+        return list_scan_refs(bumps, args.arch, args.list_scan_refs)
 
     sections: list[str] = []
     failed = False
@@ -459,7 +589,7 @@ def main() -> int:
             try:
                 old = load_image(registry, bump.old)
                 new = load_image(registry, bump.new)
-                sections.append(render_bump(bump, old, new))
+                sections.append(render_bump(bump, old, new, args.grype_dir))
             except Exception as err:  # one unreadable image shouldn't hide the others
                 failed = True
                 print(f"::warning::{bump.new.display}: {err}", file=sys.stderr)
@@ -472,7 +602,9 @@ def main() -> int:
         report = "## 🔎 What changed in the pinned images\n\n" + "\n".join(sections)
         report += (
             f"\n<sub>OS packages read from each image's apk/dpkg database ({PLATFORM_OS}/{args.arch}). "
-            "Language packages installed outside the OS package manager are not listed.</sub>\n"
+            "Language packages installed outside the OS package manager are not listed"
+            + (" there; Grype scans the whole image, them included." if args.grype_dir else ".")
+            + "</sub>\n"
         )
     if args.out:
         args.out.write_text(report)

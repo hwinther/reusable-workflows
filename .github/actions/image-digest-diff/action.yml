@@ -11,6 +11,12 @@ description: |
   the image config (entrypoint, user, env, labels). Language packages installed outside the OS
   package manager (pip, npm, Go modules) are not listed.
 
+  With `grype_scan` (default on), Grype scans the old and new image too (the whole image, language
+  packages included) and the report adds vulnerability counts per severity and the findings the bump
+  fixes and introduces. The Grype DB is restored from the same `grype-db-v6-*` cache `_scan-image`
+  saves on the default branch; this action only reads it, and without one Grype downloads the DB
+  (about a minute). Images over 2 GiB compressed are skipped.
+
   The report goes to the job summary and a sticky PR comment. A PR whose diff no longer bumps any
   digest has its comment deleted. Report only: an image it can't read becomes a warning in the
   report, and the action does not fail on what it finds.
@@ -27,6 +33,10 @@ inputs:
     required: false
     description: "PR to compare. Defaults to the pull_request event's PR."
     default: ""
+  repository:
+    required: false
+    description: "Repository of `pr_number` (owner/name), when it is not this one; then set `comment: false`, since the comment goes to this repository's PR."
+    default: ""
   platform_arch:
     required: false
     description: "Architecture of the linux image to compare when a digest is a multi-platform index."
@@ -39,6 +49,10 @@ inputs:
     required: false
     description: "Registry host that `registry_token` is sent to."
     default: "ghcr.io"
+  grype_scan:
+    required: false
+    description: "Scan the old and new image with Grype and report the vulnerabilities fixed and introduced."
+    default: "true"
   comment:
     required: false
     description: "Keep the sticky PR comment in sync. false: job summary and `report` output only."
@@ -59,26 +73,114 @@ outputs:
 runs:
   using: "composite"
   steps:
-    - name: Compare the bumped digests
-      id: report
+    - name: Read the pull request diff
+      id: diff
       shell: bash
       env:
         GH_TOKEN: ${{ inputs.github_token }}
         PR_NUMBER: ${{ inputs.pr_number != '' && inputs.pr_number || github.event.pull_request.number }}
+        PR_REPOSITORY: ${{ inputs.repository != '' && inputs.repository || github.repository }}
+      run: |
+        set -euo pipefail
+        if [ -z "${PR_NUMBER:-}" ]; then
+          echo "No pull request for this event and no pr_number given; nothing to compare."
+          exit 0
+        fi
+        gh pr diff "$PR_NUMBER" --repo "$PR_REPOSITORY" > "${RUNNER_TEMP}/image-digest-diff.diff"
+        echo "path=${RUNNER_TEMP}/image-digest-diff.diff" >> "$GITHUB_OUTPUT"
+
+    - name: List the images to scan
+      id: scan-list
+      if: inputs.grype_scan == 'true' && steps.diff.outputs.path != ''
+      shell: bash
+      env:
+        DIFF: ${{ steps.diff.outputs.path }}
         PLATFORM_ARCH: ${{ inputs.platform_arch }}
         REGISTRY_TOKEN: ${{ inputs.registry_token }}
         REGISTRY_AUTH_HOST: ${{ inputs.registry_auth_host }}
       run: |
         set -euo pipefail
-        if [ -z "${PR_NUMBER:-}" ]; then
-          echo "No pull request for this event and no pr_number given; nothing to compare."
-          echo "bumps=0" >> "$GITHUB_OUTPUT"
-          exit 0
+        list="${RUNNER_TEMP}/image-digest-diff-scan.txt"
+        python3 -I "$GITHUB_ACTION_PATH/scripts/image_digest_diff.py" --diff "$DIFF" --arch "$PLATFORM_ARCH" --list-scan-refs "$list"
+        if [ -s "$list" ]; then
+          echo "list=${list}" >> "$GITHUB_OUTPUT"
+          echo "dir=${RUNNER_TEMP}/image-digest-diff-grype" >> "$GITHUB_OUTPUT"
         fi
-        diff="${RUNNER_TEMP}/image-digest-diff.diff"
+
+    # Same key scheme as _scan-image (one DB build a day, around 06:30 UTC, so the key rolls over at
+    # 08:00 UTC). Restore only: this runs on PRs, whose caches are scoped to the PR, and the default
+    # branch's image scans already save it.
+    - name: Grype DB cache key
+      id: grype-db
+      if: steps.scan-list.outputs.list != ''
+      shell: bash
+      run: |
+        set -euo pipefail
+        echo "key=grype-db-v6-$(date -u -d '-8 hours' +%Y-%m-%d)" >> "$GITHUB_OUTPUT"
+        echo "dir=${XDG_CACHE_HOME:-$HOME/.cache}/grype/db" >> "$GITHUB_OUTPUT"
+
+    - name: Restore Grype DB
+      if: steps.grype-db.outputs.key != ''
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.grype-db.outputs.dir }}
+        key: ${{ steps.grype-db.outputs.key }}
+        restore-keys: grype-db-v6-
+
+    - name: Install Grype
+      id: grype
+      if: steps.scan-list.outputs.list != ''
+      uses: anchore/scan-action/download-grype@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
+
+    # One image that can't be scanned leaves its JSON out; the report says so for that image.
+    - name: Scan the old and new images
+      if: steps.scan-list.outputs.list != ''
+      shell: bash
+      env:
+        GRYPE_CMD: ${{ steps.grype.outputs.cmd }}
+        LIST: ${{ steps.scan-list.outputs.list }}
+        OUT_DIR: ${{ steps.scan-list.outputs.dir }}
+        PLATFORM_ARCH: ${{ inputs.platform_arch }}
+        REGISTRY_TOKEN: ${{ inputs.registry_token }}
+        REGISTRY_AUTH_HOST: ${{ inputs.registry_auth_host }}
+      run: |
+        set -uo pipefail
+        mkdir -p "$OUT_DIR"
+        if [ -n "$REGISTRY_TOKEN" ]; then
+          export GRYPE_REGISTRY_AUTH_AUTHORITY="$REGISTRY_AUTH_HOST"
+          export GRYPE_REGISTRY_AUTH_USERNAME="token"
+          export GRYPE_REGISTRY_AUTH_PASSWORD="$REGISTRY_TOKEN"
+        fi
+        while read -r hex source; do
+          echo "::group::grype ${source}"
+          if ! "$GRYPE_CMD" "$source" --platform "linux/${PLATFORM_ARCH}" -o json --file "${OUT_DIR}/${hex}.json"; then
+            echo "::warning::Grype could not scan ${source}"
+            rm -f "${OUT_DIR}/${hex}.json"
+          fi
+          echo "::endgroup::"
+        done < "$LIST"
+
+    - name: Compare the bumped digests
+      id: report
+      if: steps.diff.outputs.path != ''
+      shell: bash
+      env:
+        DIFF: ${{ steps.diff.outputs.path }}
+        GRYPE_DIR: ${{ inputs.grype_scan == 'true' && steps.scan-list.outputs.dir || '' }}
+        GRYPE_ENABLED: ${{ inputs.grype_scan }}
+        PLATFORM_ARCH: ${{ inputs.platform_arch }}
+        REGISTRY_TOKEN: ${{ inputs.registry_token }}
+        REGISTRY_AUTH_HOST: ${{ inputs.registry_auth_host }}
+      run: |
+        set -euo pipefail
         report="${RUNNER_TEMP}/image-digest-diff.md"
-        gh pr diff "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" > "$diff"
-        python3 -I "$GITHUB_ACTION_PATH/scripts/image_digest_diff.py" --diff "$diff" --arch "$PLATFORM_ARCH" --out "$report"
+        args=(--diff "$DIFF" --arch "$PLATFORM_ARCH" --out "$report")
+        # Scanning on but nothing listed (every image over the size limit or unreadable): still
+        # report "no scan" per image rather than leaving the section out.
+        if [ "$GRYPE_ENABLED" = "true" ]; then
+          args+=(--grype-dir "${GRYPE_DIR:-${RUNNER_TEMP}/image-digest-diff-grype}")
+        fi
+        python3 -I "$GITHUB_ACTION_PATH/scripts/image_digest_diff.py" "${args[@]}"
         bumps=$(grep -c '^### ' "$report" || true)
         echo "bumps=${bumps}" >> "$GITHUB_OUTPUT"
         if [ -s "$report" ]; then
