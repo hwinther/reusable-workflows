@@ -15,7 +15,7 @@ name: "Image digest diff"
 #       paths: ["**/Dockerfile*", "clusters/**"]
 #   jobs:
 #     image-digest-diff:
-#       uses: hwinther/reusable-workflows/.github/workflows/image-digest-diff.yml@v2 # or a release SHA
+#       uses: hwinther/reusable-workflows/.github/workflows/image-digest-diff.yml@v2.51.0 # or a release SHA
 #       permissions:
 #         contents: read
 #         packages: read
@@ -58,7 +58,7 @@ jobs:
       pull-requests: write
     steps:
       - name: Compare the bumped digests
-        uses: hwinther/reusable-workflows/.github/actions/image-digest-diff@v2
+        uses: hwinther/reusable-workflows/.github/actions/image-digest-diff@v2.51.0
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}
           platform_arch: ${{ inputs.platform_arch }}
