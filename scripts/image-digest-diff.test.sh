@@ -140,6 +140,44 @@ same = idd.Image(new_ref, B, cfg_old, dict(old.packages), "dpkg", 100)
 ok("rebuild with no package change", "No package changes" in idd.render_bump(idd.Bump(old_ref, new_ref, {"f"}), old, same))
 ok("pipes escaped", idd.md("a|b") == "a\\|b")
 
+# --- grype comparison
+def grype_doc(*matches):
+    return {"matches": [
+        {"vulnerability": {"id": v, "severity": sev, "dataSource": f"https://example.test/{v}",
+                           "fix": {"versions": fix, "state": "fixed" if fix else "not-fixed"}},
+         "artifact": {"name": pkg, "version": ver}}
+        for v, sev, pkg, ver, fix in matches]}
+
+gdir = work / "grype"
+gdir.mkdir()
+(gdir / f"{A[7:]}.json").write_text(json.dumps(grype_doc(
+    ("CVE-1", "High", "libssl3", "3.5.7", ["3.5.9"]),
+    ("CVE-2", "Low", "zlib1g", "1.3", []),
+    ("CVE-3", "Critical", "libc6", "2.41-1", ["2.41-2"]))))
+(gdir / f"{B[7:]}.json").write_text(json.dumps(grype_doc(
+    ("CVE-2", "Low", "zlib1g", "1.3", []),
+    ("CVE-4", "Medium", "pip", "24.0", ["24.1"]))))
+md = idd.render_bump(idd.Bump(old_ref, new_ref, {"Dockerfile"}), old, new, gdir)
+(work / "grype-report.md").write_text(md)
+ok("severity table", "| | Critical | High | Medium | Low | Total |" in md and "| Old | 1 | 1 | 0 | 1 | 3 |" in md and "| New | 0 | 0 | 1 | 1 | 2 |" in md)
+ok("fixed section", "Fixed by this bump (2)" in md and "| [CVE-3](https://example.test/CVE-3) | Critical | `libc6` | 2.41-1 |" in md)
+ok("fixed sorted by severity", md.index("CVE-3") < md.index("CVE-1"))
+ok("new section", "New in this bump (1)" in md and "`pip 24.0` | 24.1 |" in md)
+ok("unchanged finding not listed", "CVE-2" not in md)
+missing = idd.render_bump(idd.Bump(old_ref, idd.parse_ref_string(f"debian:trixie-slim@{C}"), {"f"}), old, new, gdir)
+ok("missing scan said", "No Grype scan of the new image" in missing)
+(gdir / f"{C[7:]}.json").write_text(json.dumps(grype_doc(
+    ("CVE-1", "High", "libssl3", "3.5.7", ["3.5.9"]),
+    ("CVE-2", "Low", "zlib1g", "1.3", []),
+    ("CVE-3", "Critical", "libc6", "2.41-1", ["2.41-2"]))))
+same_scan = idd.render_bump(idd.Bump(old_ref, idd.parse_ref_string(f"debian:trixie-slim@{C}"), {"f"}), old, new, gdir)
+ok("no change in findings", "No vulnerabilities fixed or introduced" in same_scan)
+many = grype_doc(*[(f"CVE-{i}", "High", "p", "1", []) for i in range(30)])
+(gdir / f"{D[7:]}.json").write_text(json.dumps(many))
+capped = idd.render_vulns(idd.load_grype(gdir / f"{D[7:]}.json"), {})
+ok("rows capped", "5 more" in capped[-2] if capped[-1] == "" else False)
+ok("no grype dir, no section", "Vulnerabilities" not in idd.render_bump(idd.Bump(old_ref, new_ref, {"f"}), old, new))
+
 print(f"{passed} passed, {failed} failed")
 sys.exit(1 if failed else 0)
 PY
