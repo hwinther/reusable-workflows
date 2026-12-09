@@ -1,0 +1,105 @@
+name: "Image digest diff"
+description: |
+  What changed between the old and new digest of each pinned image a pull request bumps.
+
+  Dependabot and Renovate digest bumps (`image:tag@sha256:old` -> `@sha256:new`) come without a
+  changelog, and Dependabot rewrites its PR body on every rebase. This action reads the PR diff
+  (`gh pr diff`, no checkout needed), pairs each removed `<image>@sha256:<digest>` with the added one
+  for the same image in the same file, pulls both manifests from the registry (one platform, default
+  linux/amd64), reads the OS package database out of the layers (apk for Wolfi/Chainguard/Alpine,
+  dpkg for Debian and distroless) and reports packages changed, added and removed, plus changes to
+  the image config (entrypoint, user, env, labels). Language packages installed outside the OS
+  package manager (pip, npm, Go modules) are not listed.
+
+  The report goes to the job summary and a sticky PR comment. A PR whose diff no longer bumps any
+  digest has its comment deleted. Report only: an image it can't read becomes a warning in the
+  report, and the action does not fail on what it finds.
+
+  Pulls are anonymous, except from `registry_auth_host` (default ghcr.io) when `registry_token` is
+  set; pass the job's GITHUB_TOKEN with `packages: read` there for the repo's own private images.
+  Needs `python3` on the runner; zstd-compressed layers also need the `zstd` CLI.
+
+inputs:
+  github_token:
+    required: true
+    description: "Token that reads the PR diff (pull-requests: read) and keeps the comment (pull-requests: write)."
+  pr_number:
+    required: false
+    description: "PR to compare. Defaults to the pull_request event's PR."
+    default: ""
+  platform_arch:
+    required: false
+    description: "Architecture of the linux image to compare when a digest is a multi-platform index."
+    default: "amd64"
+  registry_token:
+    required: false
+    description: "Optional password for pulls from `registry_auth_host`, e.g. GITHUB_TOKEN with packages: read for private GHCR images. Anonymous when empty."
+    default: ""
+  registry_auth_host:
+    required: false
+    description: "Registry host that `registry_token` is sent to."
+    default: "ghcr.io"
+  comment:
+    required: false
+    description: "Keep the sticky PR comment in sync. false: job summary and `report` output only."
+    default: "true"
+  comment_identifier:
+    required: false
+    description: "Identifier of the sticky comment; set distinct values to run several of these on one PR."
+    default: "image-digest-diff"
+
+outputs:
+  report:
+    description: "The Markdown report; empty when the PR bumps no image digest."
+    value: ${{ steps.report.outputs.report }}
+  bumps:
+    description: "Number of image digest bumps found in the diff."
+    value: ${{ steps.report.outputs.bumps }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Compare the bumped digests
+      id: report
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github_token }}
+        PR_NUMBER: ${{ inputs.pr_number != '' && inputs.pr_number || github.event.pull_request.number }}
+        PLATFORM_ARCH: ${{ inputs.platform_arch }}
+        REGISTRY_TOKEN: ${{ inputs.registry_token }}
+        REGISTRY_AUTH_HOST: ${{ inputs.registry_auth_host }}
+      run: |
+        set -euo pipefail
+        if [ -z "${PR_NUMBER:-}" ]; then
+          echo "No pull request for this event and no pr_number given; nothing to compare."
+          echo "bumps=0" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        diff="${RUNNER_TEMP}/image-digest-diff.diff"
+        report="${RUNNER_TEMP}/image-digest-diff.md"
+        gh pr diff "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" > "$diff"
+        python3 -I "$GITHUB_ACTION_PATH/scripts/image_digest_diff.py" --diff "$diff" --arch "$PLATFORM_ARCH" --out "$report"
+        bumps=$(grep -c '^### ' "$report" || true)
+        echo "bumps=${bumps}" >> "$GITHUB_OUTPUT"
+        if [ -s "$report" ]; then
+          cat "$report" >> "$GITHUB_STEP_SUMMARY"
+        else
+          echo "No image digest bumps in this pull request." >> "$GITHUB_STEP_SUMMARY"
+        fi
+        delim="IMAGE_DIGEST_DIFF_$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
+        {
+          echo "report<<${delim}"
+          cat "$report"
+          echo "${delim}"
+        } >> "$GITHUB_OUTPUT"
+
+    # Empty report: delete an earlier comment (the bump was reverted) rather than post an empty one.
+    - name: Keep the sticky PR comment in sync
+      if: inputs.comment == 'true' && steps.report.outputs.bumps != ''
+      uses: hwinther/reusable-workflows/.github/actions/_sticky-pr-comment@v2
+      with:
+        github_token: ${{ inputs.github_token }}
+        comment_identifier: ${{ inputs.comment_identifier }}
+        comment_content: ${{ steps.report.outputs.report }}
+        pr_number: ${{ inputs.pr_number }}
+        delete_when_empty: "true"

@@ -1,0 +1,485 @@
+#!/usr/bin/env python3
+"""Describe what changed between the old and new digest of each pinned image in a diff.
+
+Dependabot's digest-only bumps (`image:tag@sha256:old` -> `@sha256:new`) come with no changelog: the
+PR body says "Updates chainguard/python from b00f13b to 4ce2a81" and nothing else. This script reads
+the unified diff of the PR, pairs each removed `<image>@sha256:<digest>` line with the added line for
+the same image, pulls both images' manifests anonymously from their registry, reads the OS package
+database out of the layers (apk for Wolfi/Chainguard/Alpine, dpkg for Debian and distroless) and
+writes a Markdown report: packages changed, added and removed, and changes to the image config
+(entrypoint, user, env, labels).
+
+Only the Python standard library is used. Layers compressed with zstd need the `zstd` CLI.
+
+Pulls are anonymous, except for the registry named in REGISTRY_AUTH_HOST (default ghcr.io) when
+REGISTRY_TOKEN is set: then the token is sent as the password for the pull token, which reads private
+packages (on GitHub Actions: the job's GITHUB_TOKEN with `packages: read`).
+
+Usage:
+    gh pr diff 123 | image_digest_diff.py --out report.md
+    image_digest_diff.py --pair cgr.dev/chainguard/python:latest@sha256:aaa...  cgr.dev/...@sha256:bbb...
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import gzip
+import hashlib
+import io
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass, field
+from pathlib import Path
+
+PLATFORM_OS = "linux"
+USER_AGENT = "image-digest-diff/1"
+
+MANIFEST_ACCEPT = ", ".join(
+    [
+        "application/vnd.oci.image.index.v1+json",
+        "application/vnd.docker.distribution.manifest.list.v2+json",
+        "application/vnd.oci.image.manifest.v1+json",
+        "application/vnd.docker.distribution.manifest.v2+json",
+    ]
+)
+
+# Package databases, as paths inside the image without the leading slash.
+APK_DBS = ("lib/apk/db/installed", "usr/lib/apk/db/installed")
+DPKG_STATUS = "var/lib/dpkg/status"
+DPKG_STATUS_D = "var/lib/dpkg/status.d/"  # distroless: one file per package
+
+# `image@sha256:<hex>` with an optional tag; the image part may carry a registry host and port.
+REF_RE = re.compile(
+    r"(?P<image>[a-z0-9][a-z0-9._\-/:]*?[a-z0-9])(?::(?P<tag>[\w][\w.\-]{0,127}))?@(?P<digest>sha256:[0-9a-f]{64})"
+)
+
+
+# --------------------------------------------------------------------------------------------- refs
+
+
+@dataclass(frozen=True)
+class ImageRef:
+    registry: str  # host used for the API, e.g. registry-1.docker.io
+    repository: str  # e.g. library/debian
+    tag: str | None
+    digest: str
+    display: str  # the image name as written, without tag and digest
+
+    @property
+    def key(self) -> str:
+        return f"{self.registry}/{self.repository}"
+
+    def __str__(self) -> str:
+        tag = f":{self.tag}" if self.tag else ""
+        return f"{self.display}{tag}@{self.digest}"
+
+
+def parse_ref(image: str, tag: str | None, digest: str) -> ImageRef:
+    first, _, rest = image.partition("/")
+    if rest and ("." in first or ":" in first or first == "localhost"):
+        registry, repository = first, rest
+    else:
+        registry, repository = "docker.io", image
+    if registry == "docker.io":
+        registry = "registry-1.docker.io"
+        if "/" not in repository:
+            repository = f"library/{repository}"
+    return ImageRef(registry, repository, tag, digest, image)
+
+
+def parse_ref_string(text: str) -> ImageRef:
+    m = REF_RE.fullmatch(text.strip())
+    if not m:
+        raise SystemExit(f"not an image@sha256 reference: {text}")
+    return parse_ref(m["image"], m["tag"], m["digest"])
+
+
+@dataclass
+class Bump:
+    old: ImageRef
+    new: ImageRef
+    files: set[str] = field(default_factory=set)
+
+
+def bumps_from_diff(diff: str) -> list[Bump]:
+    """Pair each removed image@digest with the added one for the same repository, per file."""
+    removed: dict[tuple[str, str], list[ImageRef]] = {}
+    added: dict[tuple[str, str], list[ImageRef]] = {}
+    path = ""
+    for line in diff.splitlines():
+        if line.startswith("+++ "):
+            target = line[4:].strip()
+            path = target[2:] if target.startswith("b/") else target
+            continue
+        if line.startswith("--- ") or line[:1] not in ("+", "-"):
+            continue
+        side = removed if line[0] == "-" else added
+        for m in REF_RE.finditer(line[1:]):
+            ref = parse_ref(m["image"], m["tag"], m["digest"])
+            side.setdefault((path, ref.key), []).append(ref)
+
+    bumps: dict[tuple[str, str, str], Bump] = {}
+    for (path, key), olds in removed.items():
+        for old, new in zip(olds, added.get((path, key), [])):
+            if old.digest == new.digest:
+                continue
+            pair = (key, old.digest, new.digest)
+            bump = bumps.setdefault(pair, Bump(old, new))
+            bump.files.add(path)
+    return list(bumps.values())
+
+
+# ----------------------------------------------------------------------------------------- registry
+
+
+class _DropAuthOnRedirect(urllib.request.HTTPRedirectHandler):
+    """Blob downloads redirect to object storage with a signed URL, which rejects (HTTP 400) a request
+    that still carries the registry's bearer token."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None and urllib.parse.urlsplit(newurl).netloc != urllib.parse.urlsplit(req.full_url).netloc:
+            new.headers.pop("Authorization", None)
+            new.unredirected_hdrs.pop("Authorization", None)
+        return new
+
+
+_OPENER = urllib.request.build_opener(_DropAuthOnRedirect)
+
+
+class Registry:
+    """Anonymous pull client for the OCI distribution API."""
+
+    def __init__(self, platform_arch: str, cache: Path):
+        self.arch = platform_arch
+        self.cache = cache
+        self.tokens: dict[tuple[str, str], str] = {}
+
+    def _request(self, ref: ImageRef, path: str, accept: str | None = None):
+        url = f"https://{ref.registry}/v2/{ref.repository}/{path}"
+        headers = {"User-Agent": USER_AGENT}
+        if accept:
+            headers["Accept"] = accept
+        token = self.tokens.get((ref.registry, ref.repository))
+        for attempt in range(2):
+            if token:
+                headers["Authorization"] = f"Bearer {token}"
+            try:
+                return _OPENER.open(urllib.request.Request(url, headers=headers), timeout=120)
+            except urllib.error.HTTPError as err:
+                if err.code != 401 or attempt:
+                    raise
+                token = self._token(ref, err.headers.get("WWW-Authenticate", ""))
+        raise AssertionError("unreachable")
+
+    def _token(self, ref: ImageRef, challenge: str) -> str:
+        if not challenge.lower().startswith("bearer "):
+            raise RuntimeError(f"{ref.registry}: unsupported auth challenge {challenge!r}")
+        params = dict(re.findall(r'(\w+)="([^"]*)"', challenge))
+        query = {"scope": f"repository:{ref.repository}:pull"}
+        if "service" in params:
+            query["service"] = params["service"]
+        url = f"{params['realm']}?{urllib.parse.urlencode(query)}"
+        headers = {"User-Agent": USER_AGENT}
+        secret = os.environ.get("REGISTRY_TOKEN", "")
+        if secret and ref.registry == os.environ.get("REGISTRY_AUTH_HOST", "ghcr.io"):
+            basic = base64.b64encode(f"token:{secret}".encode()).decode()
+            headers["Authorization"] = f"Basic {basic}"
+        req = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            body = json.load(resp)
+        token = body.get("token") or body.get("access_token")
+        self.tokens[(ref.registry, ref.repository)] = token
+        return token
+
+    def manifest(self, ref: ImageRef) -> tuple[dict, str]:
+        """The image manifest for this platform, and its digest (differs from ref's for an index)."""
+        digest = ref.digest
+        with self._request(ref, f"manifests/{digest}", MANIFEST_ACCEPT) as resp:
+            doc = json.load(resp)
+        if "manifests" in doc:
+            matches = [
+                m
+                for m in doc["manifests"]
+                if m.get("platform", {}).get("os") == PLATFORM_OS
+                and m.get("platform", {}).get("architecture") == self.arch
+            ]
+            if not matches:
+                raise RuntimeError(f"{ref}: no {PLATFORM_OS}/{self.arch} entry in the index")
+            digest = matches[0]["digest"]
+            with self._request(ref, f"manifests/{digest}", MANIFEST_ACCEPT) as resp:
+                doc = json.load(resp)
+        return doc, digest
+
+    def blob(self, ref: ImageRef, digest: str) -> Path:
+        """Download a blob into the cache (shared layers are fetched once) and verify its digest."""
+        path = self.cache / digest.replace(":", "_")
+        if path.exists():
+            return path
+        sha = hashlib.sha256()
+        tmp = path.with_suffix(".part")
+        with self._request(ref, f"blobs/{digest}") as resp, open(tmp, "wb") as out:
+            while chunk := resp.read(1 << 20):
+                sha.update(chunk)
+                out.write(chunk)
+        if f"sha256:{sha.hexdigest()}" != digest:
+            tmp.unlink()
+            raise RuntimeError(f"{ref}: blob {digest} failed digest verification")
+        tmp.rename(path)
+        return path
+
+
+# ----------------------------------------------------------------------------------------- packages
+
+
+@dataclass
+class Image:
+    ref: ImageRef
+    manifest_digest: str
+    config: dict
+    packages: dict[str, str]  # name -> version
+    package_db: str  # apk, dpkg or none
+    size: int
+
+
+def open_layer(path: Path, media_type: str) -> tarfile.TarFile:
+    if "zstd" in media_type:
+        if not shutil.which("zstd"):
+            raise RuntimeError("layer is zstd-compressed and the zstd CLI is not installed")
+        raw = subprocess.run(["zstd", "-dc", str(path)], check=True, capture_output=True).stdout
+        return tarfile.open(fileobj=io.BytesIO(raw), mode="r:")
+    with open(path, "rb") as fh:
+        magic = fh.read(2)
+    if magic == b"\x1f\x8b":
+        return tarfile.open(fileobj=gzip.open(path), mode="r|")
+    return tarfile.open(path, mode="r|")
+
+
+def read_package_files(registry: Registry, ref: ImageRef, manifest: dict) -> dict[str, bytes]:
+    """The package database files as the merged filesystem has them (later layers win)."""
+    files: dict[str, bytes] = {}
+    for layer in manifest["layers"]:
+        path = registry.blob(ref, layer["digest"])
+        with open_layer(path, layer.get("mediaType", "")) as tar:
+            for member in tar:
+                name = member.name.lstrip("./")
+                base = name.rsplit("/", 1)[-1]
+                parent = name[: -len(base)]
+                if base == ".wh..wh..opq":
+                    for key in [k for k in files if k.startswith(parent)]:
+                        del files[key]
+                    continue
+                if base.startswith(".wh."):
+                    files.pop(parent + base[4:], None)
+                    continue
+                wanted = name in APK_DBS or name == DPKG_STATUS or (
+                    name.startswith(DPKG_STATUS_D) and member.isfile()
+                )
+                if wanted and member.isfile():
+                    files[name] = tar.extractfile(member).read()
+    return files
+
+
+def parse_apk(text: str) -> dict[str, str]:
+    packages: dict[str, str] = {}
+    name = version = None
+    for line in text.splitlines() + [""]:
+        if not line:
+            if name:
+                packages[name] = version or "?"
+            name = version = None
+        elif line.startswith("P:"):
+            name = line[2:]
+        elif line.startswith("V:"):
+            version = line[2:]
+    return packages
+
+
+def parse_dpkg(text: str) -> dict[str, str]:
+    packages: dict[str, str] = {}
+    for stanza in re.split(r"\n\s*\n", text):
+        fields = dict(re.findall(r"^([\w-]+):\s*(.*)$", stanza, flags=re.M))
+        if "Package" not in fields:
+            continue
+        if "Status" in fields and "installed" not in fields["Status"].split():
+            continue
+        packages[fields["Package"]] = fields.get("Version", "?")
+    return packages
+
+
+MAX_LAYER_BYTES = 2 << 30  # skip reading layers of images larger than this (compressed)
+
+
+def load_image(registry: Registry, ref: ImageRef) -> Image:
+    manifest, digest = registry.manifest(ref)
+    config = json.loads(registry.blob(ref, manifest["config"]["digest"]).read_text())
+    size = sum(layer.get("size", 0) for layer in manifest["layers"])
+    if size > MAX_LAYER_BYTES:
+        raise RuntimeError(f"{human_size(size)} compressed, over the {human_size(MAX_LAYER_BYTES)} limit")
+    files = read_package_files(registry, ref, manifest)
+    packages: dict[str, str] = {}
+    db = "none"
+    for path in APK_DBS:
+        if path in files:
+            packages.update(parse_apk(files[path].decode("utf-8", "replace")))
+            db = "apk"
+    dpkg_texts = [v for k, v in files.items() if k == DPKG_STATUS or k.startswith(DPKG_STATUS_D)]
+    if dpkg_texts:
+        for text in dpkg_texts:
+            packages.update(parse_dpkg(text.decode("utf-8", "replace")))
+        db = "dpkg" if db == "none" else f"{db}+dpkg"
+    return Image(ref, digest, config, packages, db, size)
+
+
+# ------------------------------------------------------------------------------------------- report
+
+
+def short(digest: str) -> str:
+    return digest.split(":", 1)[-1][:12]
+
+
+def md(text: object) -> str:
+    return str(text).replace("|", "\\|").replace("`", "'")
+
+
+def human_size(n: int) -> str:
+    for unit in ("B", "KiB", "MiB", "GiB"):
+        if abs(n) < 1024 or unit == "GiB":
+            return f"{n:.1f} {unit}" if unit != "B" else f"{n} B"
+        n /= 1024
+    return str(n)
+
+
+def config_changes(old: dict, new: dict) -> list[tuple[str, str, str]]:
+    a, b = old.get("config") or {}, new.get("config") or {}
+    rows: list[tuple[str, str, str]] = []
+    for key in ("Entrypoint", "Cmd", "User", "WorkingDir", "ExposedPorts", "Volumes", "StopSignal"):
+        if a.get(key) != b.get(key):
+            rows.append((key, json.dumps(a.get(key)), json.dumps(b.get(key))))
+    env_a = dict(e.split("=", 1) for e in a.get("Env") or [] if "=" in e)
+    env_b = dict(e.split("=", 1) for e in b.get("Env") or [] if "=" in e)
+    for name in sorted(env_a.keys() | env_b.keys()):
+        if env_a.get(name) != env_b.get(name):
+            rows.append((f"Env {name}", env_a.get(name, "—"), env_b.get(name, "—")))
+    lab_a, lab_b = a.get("Labels") or {}, b.get("Labels") or {}
+    for name in sorted(lab_a.keys() | lab_b.keys()):
+        if lab_a.get(name) != lab_b.get(name):
+            rows.append((f"Label {name}", lab_a.get(name, "—"), lab_b.get(name, "—")))
+    return rows
+
+
+def render_bump(bump: Bump, old: Image, new: Image) -> str:
+    title = bump.new.display + (f":{bump.new.tag}" if bump.new.tag else "")
+    if bump.old.tag and bump.old.tag != bump.new.tag:
+        title = f"{bump.old.display}:{bump.old.tag} → {bump.new.tag}"
+    out = [f"### `{title}`", ""]
+    files = ", ".join(f"`{f}`" for f in sorted(bump.files))
+    out.append(f"`{short(bump.old.digest)}` → `{short(bump.new.digest)}` in {files}")
+    out.append("")
+    out.append("| | Old | New |")
+    out.append("|---|---|---|")
+    out.append(f"| Created | {md(old.config.get('created', '?'))} | {md(new.config.get('created', '?'))} |")
+    out.append(f"| Compressed size ({PLATFORM_OS}/{REGISTRY_ARCH}) | {human_size(old.size)} | {human_size(new.size)} |")
+    out.append(f"| Packages ({new.package_db}) | {len(old.packages)} | {len(new.packages)} |")
+    out.append("")
+
+    changed = sorted(n for n in old.packages.keys() & new.packages.keys() if old.packages[n] != new.packages[n])
+    added = sorted(new.packages.keys() - old.packages.keys())
+    removed = sorted(old.packages.keys() - new.packages.keys())
+
+    if old.package_db == "none" and new.package_db == "none":
+        out.append("_No apk or dpkg package database in either image; only the config is compared._")
+        out.append("")
+    elif not (changed or added or removed):
+        out.append("**No package changes.** Same packages at the same versions: a rebuild.")
+        out.append("")
+    else:
+        rows = [(n, old.packages[n], new.packages[n]) for n in changed]
+        rows += [(n, "—", new.packages[n]) for n in added]
+        rows += [(n, old.packages[n], "—") for n in removed]
+        summary = f"{len(changed)} changed, {len(added)} added, {len(removed)} removed"
+        out.append(f"**Packages:** {summary}")
+        out.append("")
+        out.append("| Package | Old | New |")
+        out.append("|---|---|---|")
+        out.extend(f"| `{md(n)}` | {md(a)} | {md(b)} |" for n, a, b in rows)
+        out.append("")
+
+    cfg = config_changes(old.config, new.config)
+    if cfg:
+        out.append("**Image config**")
+        out.append("")
+        out.append("| Field | Old | New |")
+        out.append("|---|---|---|")
+        out.extend(f"| {md(k)} | `{md(a)}` | `{md(b)}` |" for k, a, b in cfg)
+        out.append("")
+    return "\n".join(out)
+
+
+REGISTRY_ARCH = "amd64"
+
+
+def main() -> int:
+    global REGISTRY_ARCH
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument(
+        "--pair", nargs=2, action="append", metavar=("OLD", "NEW"), help="compare two references directly"
+    )
+    parser.add_argument("--diff", type=Path, help="unified diff to read (default: stdin unless --pair is given)")
+    parser.add_argument("--arch", default="amd64", help="platform architecture to compare (default: amd64)")
+    parser.add_argument("--out", type=Path, help="write the Markdown report here (default: stdout)")
+    parser.add_argument("--cache", type=Path, help="blob cache directory (default: a temporary directory)")
+    args = parser.parse_args()
+    REGISTRY_ARCH = args.arch
+
+    if args.pair:
+        bumps = [Bump(parse_ref_string(a), parse_ref_string(b), {"(command line)"}) for a, b in args.pair]
+    else:
+        text = args.diff.read_text() if args.diff else sys.stdin.read()
+        bumps = bumps_from_diff(text)
+
+    sections: list[str] = []
+    failed = False
+    with tempfile.TemporaryDirectory() as tmp:
+        cache = args.cache or Path(tmp)
+        cache.mkdir(parents=True, exist_ok=True)
+        registry = Registry(args.arch, cache)
+        for bump in bumps:
+            print(f"comparing {bump.old} -> {bump.new.digest}", file=sys.stderr)
+            try:
+                old = load_image(registry, bump.old)
+                new = load_image(registry, bump.new)
+                sections.append(render_bump(bump, old, new))
+            except Exception as err:  # one unreadable image shouldn't hide the others
+                failed = True
+                print(f"::warning::{bump.new.display}: {err}", file=sys.stderr)
+                pair = f"`{short(bump.old.digest)}` → `{short(bump.new.digest)}`"
+                sections.append(f"### `{bump.new.display}`\n\n⚠️ Could not compare {pair}: {md(err)}\n")
+
+    if not bumps:
+        report = ""
+    else:
+        report = "## 🔎 What changed in the pinned images\n\n" + "\n".join(sections)
+        report += (
+            f"\n<sub>OS packages read from each image's apk/dpkg database ({PLATFORM_OS}/{args.arch}). "
+            "Language packages installed outside the OS package manager are not listed.</sub>\n"
+        )
+    if args.out:
+        args.out.write_text(report)
+    else:
+        sys.stdout.write(report)
+    return 1 if failed and not sections else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
