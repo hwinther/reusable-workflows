@@ -6,7 +6,8 @@ PR body says "Updates chainguard/python from b00f13b to 4ce2a81" and nothing els
 the unified diff of the PR, pairs each removed `<image>@sha256:<digest>` line with the added line for
 the same image, pulls both images' manifests anonymously from their registry, reads the OS package
 database out of the layers (apk for Wolfi/Chainguard/Alpine, dpkg for Debian and distroless) and
-writes a Markdown report: packages changed, added and removed, and changes to the image config
+the Python packages installed with pip (`*.dist-info/METADATA` and `*.egg-info/PKG-INFO` anywhere in
+the image), and writes a Markdown report: packages changed, added and removed, and changes to the image config
 (entrypoint, user, env, labels).
 
 Only the Python standard library is used. Layers compressed with zstd need the `zstd` CLI.
@@ -61,6 +62,9 @@ MANIFEST_ACCEPT = ", ".join(
 APK_DBS = ("lib/apk/db/installed", "usr/lib/apk/db/installed")
 DPKG_STATUS = "var/lib/dpkg/status"
 DPKG_STATUS_D = "var/lib/dpkg/status.d/"  # distroless: one file per package
+# Python distributions, wherever their site-packages is (system, venv, --target directory).
+PY_METADATA_RE = re.compile(r"[^/]+\.(?:dist-info/METADATA|egg-info/PKG-INFO)$")
+PY_HEADER_BYTES = 16384  # Name and Version are in the header, before the long description
 
 # `image@sha256:<hex>` with an optional tag; the image part may carry a registry host and port.
 REF_RE = re.compile(
@@ -254,6 +258,7 @@ class Image:
     packages: dict[str, str]  # name -> version
     package_db: str  # apk, dpkg or none
     size: int
+    python: dict[str, str] = field(default_factory=dict)  # normalized name -> version(s)
 
 
 def open_layer(path: Path, media_type: str) -> tarfile.TarFile:
@@ -284,13 +289,16 @@ def read_package_files(registry: Registry, ref: ImageRef, manifest: dict) -> dic
                         del files[key]
                     continue
                 if base.startswith(".wh."):
-                    files.pop(parent + base[4:], None)
+                    gone = parent + base[4:]
+                    for key in [k for k in files if k == gone or k.startswith(gone + "/")]:
+                        del files[key]
                     continue
-                wanted = name in APK_DBS or name == DPKG_STATUS or (
-                    name.startswith(DPKG_STATUS_D) and member.isfile()
-                )
-                if wanted and member.isfile():
+                if not member.isfile():
+                    continue
+                if name in APK_DBS or name == DPKG_STATUS or name.startswith(DPKG_STATUS_D):
                     files[name] = tar.extractfile(member).read()
+                elif PY_METADATA_RE.search(name):
+                    files[name] = tar.extractfile(member).read(PY_HEADER_BYTES)
     return files
 
 
@@ -307,6 +315,20 @@ def parse_apk(text: str) -> dict[str, str]:
         elif line.startswith("V:"):
             version = line[2:]
     return packages
+
+
+def normalize_python_name(name: str) -> str:
+    """PEP 503 form, so `Foo_Bar` and `foo-bar` are one package."""
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def parse_python_metadata(text: str) -> tuple[str, str] | None:
+    header = text.replace("\r\n", "\n").split("\n\n", 1)[0]
+    name = re.search(r"^Name:\s*(.+?)\s*$", header, flags=re.M)
+    version = re.search(r"^Version:\s*(.+?)\s*$", header, flags=re.M)
+    if not name or not version:
+        return None
+    return normalize_python_name(name[1]), version[1]
 
 
 def parse_dpkg(text: str) -> dict[str, str]:
@@ -342,7 +364,15 @@ def load_image(registry: Registry, ref: ImageRef) -> Image:
         for text in dpkg_texts:
             packages.update(parse_dpkg(text.decode("utf-8", "replace")))
         db = "dpkg" if db == "none" else f"{db}+dpkg"
-    return Image(ref, digest, config, packages, db, size)
+    python: dict[str, set[str]] = {}
+    for path, data in files.items():
+        if PY_METADATA_RE.search(path):
+            parsed = parse_python_metadata(data.decode("utf-8", "replace"))
+            if parsed:
+                python.setdefault(parsed[0], set()).add(parsed[1])
+    # One distribution can sit in several site-packages (system and venv) at different versions.
+    python_versions = {n: ", ".join(sorted(v)) for n, v in python.items()}
+    return Image(ref, digest, config, packages, db, size, python_versions)
 
 
 # ------------------------------------------------------------------------------------------- report
@@ -476,6 +506,30 @@ def grype_file(grype_dir: Path, ref: ImageRef) -> Path:
     return grype_dir / f"{ref.digest.split(':', 1)[1]}.json"
 
 
+COLLAPSE_ROWS = 15  # longer package tables go in a <details> block
+
+
+def package_changes(old: dict[str, str], new: dict[str, str]) -> tuple[list[str], list[str], list[str]]:
+    changed = sorted(n for n in old.keys() & new.keys() if old[n] != new[n])
+    return changed, sorted(new.keys() - old.keys()), sorted(old.keys() - new.keys())
+
+
+def package_section(label: str, old: dict[str, str], new: dict[str, str], changes) -> list[str]:
+    changed, added, removed = changes
+    if not (changed or added or removed):
+        return [f"**{label}:** no changes", ""]
+    rows = [(n, old[n], new[n]) for n in changed]
+    rows += [(n, "—", new[n]) for n in added]
+    rows += [(n, old[n], "—") for n in removed]
+    counts = f"{len(changed)} changed, {len(added)} added, {len(removed)} removed"
+    table = ["| Package | Old | New |", "|---|---|---|"]
+    table += [f"| `{md(n)}` | {md(a)} | {md(b)} |" for n, a, b in rows]
+    if len(rows) <= COLLAPSE_ROWS:
+        return [f"**{label}:** {counts}", "", *table, ""]
+    # The blank line after <summary> makes GitHub render the table inside as Markdown.
+    return ["<details>", f"<summary><b>{label}:</b> {counts}</summary>", "", *table, "", "</details>", ""]
+
+
 def render_bump(bump: Bump, old: Image, new: Image, grype_dir: Path | None = None) -> str:
     title = bump.new.display + (f":{bump.new.tag}" if bump.new.tag else "")
     if bump.old.tag and bump.old.tag != bump.new.tag:
@@ -488,30 +542,35 @@ def render_bump(bump: Bump, old: Image, new: Image, grype_dir: Path | None = Non
     out.append("|---|---|---|")
     out.append(f"| Created | {md(old.config.get('created', '?'))} | {md(new.config.get('created', '?'))} |")
     out.append(f"| Compressed size ({PLATFORM_OS}/{REGISTRY_ARCH}) | {human_size(old.size)} | {human_size(new.size)} |")
-    out.append(f"| Packages ({new.package_db}) | {len(old.packages)} | {len(new.packages)} |")
+    if old.package_db != "none" or new.package_db != "none":
+        out.append(f"| OS packages ({new.package_db}) | {len(old.packages)} | {len(new.packages)} |")
+    if old.python or new.python:
+        out.append(f"| Python packages | {len(old.python)} | {len(new.python)} |")
     out.append("")
 
-    changed = sorted(n for n in old.packages.keys() & new.packages.keys() if old.packages[n] != new.packages[n])
-    added = sorted(new.packages.keys() - old.packages.keys())
-    removed = sorted(old.packages.keys() - new.packages.keys())
+    os_changes = package_changes(old.packages, new.packages)
+    py_changes = package_changes(old.python, new.python)
+    has_os_db = not (old.package_db == "none" and new.package_db == "none")
+    has_python = bool(old.python or new.python)
 
-    if old.package_db == "none" and new.package_db == "none":
-        out.append("_No apk or dpkg package database in either image; only the config is compared._")
+    if not has_os_db and not has_python:
+        out.append("_No apk, dpkg or Python package metadata in either image; only the config is compared._")
         out.append("")
-    elif not (changed or added or removed):
-        out.append("**No package changes.** Same packages at the same versions: a rebuild.")
+    elif not any(os_changes) and not any(py_changes):
+        if bump.old.tag != bump.new.tag:
+            out.append(
+                f"**No package changes** although the tag moved ({md(bump.old.tag)} → {md(bump.new.tag)}): "
+                "the change is outside the package metadata read here (application files, or packages "
+                "installed without apk, dpkg or pip)."
+            )
+        else:
+            out.append("**No package changes.** Same packages at the same versions: a rebuild.")
         out.append("")
     else:
-        rows = [(n, old.packages[n], new.packages[n]) for n in changed]
-        rows += [(n, "—", new.packages[n]) for n in added]
-        rows += [(n, old.packages[n], "—") for n in removed]
-        summary = f"{len(changed)} changed, {len(added)} added, {len(removed)} removed"
-        out.append(f"**Packages:** {summary}")
-        out.append("")
-        out.append("| Package | Old | New |")
-        out.append("|---|---|---|")
-        out.extend(f"| `{md(n)}` | {md(a)} | {md(b)} |" for n, a, b in rows)
-        out.append("")
+        if has_os_db:
+            out += package_section(f"OS packages ({new.package_db})", old.packages, new.packages, os_changes)
+        if has_python:
+            out += package_section("Python packages", old.python, new.python, py_changes)
 
     cfg = config_changes(old.config, new.config)
     if cfg:
@@ -601,9 +660,9 @@ def main() -> int:
     else:
         report = "## 🔎 What changed in the pinned images\n\n" + "\n".join(sections)
         report += (
-            f"\n<sub>OS packages read from each image's apk/dpkg database ({PLATFORM_OS}/{args.arch}). "
-            "Language packages installed outside the OS package manager are not listed"
-            + (" there; Grype scans the whole image, them included." if args.grype_dir else ".")
+            f"\n<sub>Packages read from each image's apk/dpkg database and Python package metadata "
+            f"({PLATFORM_OS}/{args.arch}). Other language packages (npm, Go modules, …) are not listed"
+            + ("; Grype scans the whole image, them included." if args.grype_dir else ".")
             + "</sub>\n"
         )
     if args.out:

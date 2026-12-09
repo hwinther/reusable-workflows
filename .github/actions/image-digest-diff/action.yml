@@ -8,8 +8,9 @@ description: |
   for the same image in the same file, pulls both manifests from the registry (one platform, default
   linux/amd64), reads the OS package database out of the layers (apk for Wolfi/Chainguard/Alpine,
   dpkg for Debian and distroless) and reports packages changed, added and removed, plus changes to
-  the image config (entrypoint, user, env, labels). Language packages installed outside the OS
-  package manager (pip, npm, Go modules) are not listed.
+  the image config (entrypoint, user, env, labels). Python packages installed with pip are read from
+  their `*.dist-info` / `*.egg-info` metadata anywhere in the image and listed in their own table;
+  other language packages (npm, Go modules) are not. A table over 15 rows is folded in <details>.
 
   With `grype_scan` (default on), Grype scans the old and new image too (the whole image, language
   packages included) and the report adds vulnerability counts per severity and the findings the bump
