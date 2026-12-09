@@ -1,0 +1,67 @@
+name: "Image digest diff"
+
+# What changed between the old and new digest of each pinned image a pull request bumps: OS packages
+# (apk/dpkg) changed, added and removed, and image config changes, as a sticky PR comment. For
+# Dependabot and Renovate digest bumps, which come without a changelog. A thin wrapper around the
+# `image-digest-diff` action; see its description for how it works and what it doesn't cover.
+#
+# Report only: it never fails on what it finds, so a caller can use a `paths` filter (it should not
+# be a required check). No checkout: the action reads the diff with `gh pr diff`.
+#
+# Caller:
+#
+#   on:
+#     pull_request:
+#       paths: ["**/Dockerfile*", "clusters/**"]
+#   jobs:
+#     image-digest-diff:
+#       uses: hwinther/reusable-workflows/.github/workflows/image-digest-diff.yml@v2 # or a release SHA
+#       permissions:
+#         contents: read
+#         packages: read
+#         pull-requests: write
+
+on:
+  workflow_call:
+    inputs:
+      runs_on:
+        description: "Runner label, e.g. `self-hosted` to keep a private repo's runs off the GitHub-hosted minutes quota. The runner needs bash, python3, gh and network access to the registries."
+        required: false
+        type: string
+        default: "ubuntu-latest"
+      platform_arch:
+        description: "Architecture of the linux image to compare when a digest is a multi-platform index."
+        required: false
+        type: string
+        default: "amd64"
+      registry_auth_host:
+        description: "Registry the job's GITHUB_TOKEN is sent to for pulls of private images (needs `packages: read`). Every other registry is pulled anonymously."
+        required: false
+        type: string
+        default: "ghcr.io"
+      comment_identifier:
+        description: "Identifier of the sticky PR comment."
+        required: false
+        type: string
+        default: "image-digest-diff"
+
+permissions: {}
+
+jobs:
+  diff:
+    if: github.event_name == 'pull_request' || github.event_name == 'pull_request_target'
+    runs-on: ${{ inputs.runs_on }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: read
+      pull-requests: write
+    steps:
+      - name: Compare the bumped digests
+        uses: hwinther/reusable-workflows/.github/actions/image-digest-diff@v2
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          platform_arch: ${{ inputs.platform_arch }}
+          registry_token: ${{ secrets.GITHUB_TOKEN }}
+          registry_auth_host: ${{ inputs.registry_auth_host }}
+          comment_identifier: ${{ inputs.comment_identifier }}
