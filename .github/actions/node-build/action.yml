@@ -59,7 +59,7 @@ runs:
 
   # setup-node writes a runner-managed ~/.npmrc with `//npm.pkg.github.com/:_authToken=${NODE_AUTH_TOKEN}`.
   # The token reference is by env var name, so the secret never lands on disk in plaintext.
-  - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+  - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
     name: Set up Node
     with:
       node-version: ${{ inputs.node_version }}
