@@ -466,7 +466,7 @@ runs:
       if-no-files-found: ignore
 
   - name: Test reporter
-    uses: dorny/test-reporter@d1b5dff021aa968b288b02285a8bf47471c5928a # v3.2.0
+    uses: dorny/test-reporter@cfe4f467e06cc05e761e95598cef167f4cdde525 # v3.3.1
     id: test-reporter
     if: steps.test-coverage.outputs.tests_ran == 'true' && inputs.test == 'true'
     with:
