@@ -892,7 +892,7 @@ jobs:
           test: "false"
 
       - name: Inspect code
-        uses: muno92/resharper_inspectcode@a3b685eb8080700a251370d379d86f35ab9ff648 # 1.17.10
+        uses: muno92/resharper_inspectcode@968d8b443a864dda520eb4edd54b98fda7293555 # 1.17.11
         with:
           workingDirectory: ${{ inputs.dotnet_working_directory }}
           solutionPath: ${{ inputs.dotnet_solution_file }}
