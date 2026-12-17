@@ -10,7 +10,7 @@
 
 # Python expects a hatchling-style pyproject.toml in python_working_directory with a [project.optional-dependencies] dev group (ruff, mypy, pytest, pytest-cov, build). The action runs ruff check + ruff format --check + mypy + pytest + python -m build smoke.
 
-# Semgrep (semgrep_enabled, opt-in) scans pull requests with code changes and reports only the findings
+# Semgrep (semgrep_enabled, on by default) scans pull requests with code changes and reports only the findings
 # the PR adds, compared with the PR base commit. Results go to the PR report (or a sticky comment), the job
 # summary, annotations and a `semgrep` artifact (JSON + SARIF); no Code Scanning upload, as that would need
 # security-events: write from every caller.
@@ -236,8 +236,9 @@ on:
         description: >-
           Run a Semgrep CE scan on pull requests with node, dotnet, python or go changes. It reports only
           findings the PR adds (baseline: the PR base commit), in the PR report or its own comment, the job
-          summary and annotations. No Semgrep account or token; metrics are off.
-        default: false
+          summary and annotations. No Semgrep account or token; metrics are off. On by default; set false to
+          opt out.
+        default: true
       semgrep_config:
         required: false
         type: string
