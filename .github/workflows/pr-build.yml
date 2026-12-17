@@ -10,6 +10,11 @@
 
 # Python expects a hatchling-style pyproject.toml in python_working_directory with a [project.optional-dependencies] dev group (ruff, mypy, pytest, pytest-cov, build). The action runs ruff check + ruff format --check + mypy + pytest + python -m build smoke.
 
+# Semgrep (semgrep_enabled, on by default) scans pull requests with code changes and reports only the findings
+# the PR adds, compared with the PR base commit. Results go to the PR report (or a sticky comment), the job
+# summary, annotations and a `semgrep` artifact (JSON + SARIF); no Code Scanning upload, as that would need
+# security-events: write from every caller.
+
 # Go expects a go.mod in go_working_directory. The action runs gofmt -l + go vet + go build + go test (-race, JUnit via gotestsum, coverage as Cobertura).
 
 name: "Build and lint in PR"
@@ -225,6 +230,34 @@ on:
           Add each build (and the gate's "no relevant changes") to the combined PR report rendered by
           pr-report.yml, instead of posting a comment per build. Needs a pr-report.yml caller in the repo.
         default: false
+      semgrep_enabled:
+        required: false
+        type: boolean
+        description: >-
+          Run a Semgrep CE scan on pull requests with node, dotnet, python or go changes. It reports only
+          findings the PR adds (baseline: the PR base commit), in the PR report or its own comment, the job
+          summary and annotations. No Semgrep account or token; metrics are off. On by default; set false to
+          opt out.
+        default: true
+      semgrep_config:
+        required: false
+        type: string
+        description: >-
+          Space-separated Semgrep --config values: registry rulesets (p/csharp, p/typescript, ...) or
+          paths to rule files in the repo.
+        default: "p/default"
+      semgrep_fail_severity:
+        required: false
+        type: string
+        description: >-
+          Fail the semgrep job on a new finding at or above this severity: ERROR, WARNING, INFO or none.
+          Rules that use CRITICAL/HIGH count as ERROR, MEDIUM as WARNING and LOW as INFO.
+        default: "ERROR"
+      semgrep_version:
+        required: false
+        type: string
+        description: "Semgrep version installed with pip."
+        default: "1.189.0"
     secrets:
       npm_auth_token:
         description: "Auth token for the npm registry (passed to node-build as NODE_AUTH_TOKEN). When unset, falls back to GITHUB_TOKEN — the GitHub Packages flow."
@@ -927,3 +960,198 @@ jobs:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           review-message: "Please take a look :eyes:"
           tags: "TODO:,FIXME:,BUG:"
+
+  semgrep:
+    needs: detect-changes
+    if: >-
+      inputs.semgrep_enabled && github.event_name == 'pull_request' &&
+      (needs.detect-changes.outputs.node_changes == 'true' || needs.detect-changes.outputs.dotnet_changes == 'true' ||
+      needs.detect-changes.outputs.python_changes == 'true' || needs.detect-changes.outputs.go_changes == 'true')
+    runs-on: ${{ inputs.runs_on }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The baseline scan checks out the PR base commit.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+
+      - name: Install Semgrep
+        env:
+          SEMGREP_VERSION: ${{ inputs.semgrep_version }}
+        run: |
+          set -euo pipefail
+          python -m venv "${RUNNER_TEMP}/semgrep-venv"
+          "${RUNNER_TEMP}/semgrep-venv/bin/pip" install --quiet --disable-pip-version-check "semgrep==${SEMGREP_VERSION}"
+          echo "${RUNNER_TEMP}/semgrep-venv/bin" >> "$GITHUB_PATH"
+
+      - name: Run Semgrep
+        id: scan
+        env:
+          SEMGREP_CONFIG: ${{ inputs.semgrep_config }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          OUT_DIR: ${{ runner.temp }}/semgrep
+        run: |
+          set -uo pipefail
+          mkdir -p "$OUT_DIR"
+          args=(scan --metrics=off --disable-version-check --quiet
+                --json-output="${OUT_DIR}/semgrep.json" --sarif-output="${OUT_DIR}/semgrep.sarif")
+          read -ra configs <<< "$SEMGREP_CONFIG"
+          for c in "${configs[@]}"; do args+=(--config "$c"); done
+          # Report only what the PR adds: findings already on the base commit are left out.
+          [ -n "$BASE_SHA" ] && args+=(--baseline-commit "$BASE_SHA")
+          echo "semgrep ${args[*]}"
+          set +e
+          semgrep "${args[@]}" > "${OUT_DIR}/semgrep.txt" 2>&1
+          rc=$?
+          set -e
+          echo "exit_code=${rc}" >> "$GITHUB_OUTPUT"
+          tail -n 40 "${OUT_DIR}/semgrep.txt"
+          # Findings alone exit 0 (no --error); anything else is the scan itself failing.
+          if [ "$rc" -ne 0 ] || [ ! -s "${OUT_DIR}/semgrep.json" ]; then
+            echo "::error::Semgrep exited with ${rc}; see the step log."
+            exit 1
+          fi
+
+      - name: Report the findings
+        id: report
+        if: always() && steps.scan.outcome != 'skipped'
+        env:
+          OUT_DIR: ${{ runner.temp }}/semgrep
+          SCAN_OUTCOME: ${{ steps.scan.outcome }}
+          FAIL_SEVERITY: ${{ inputs.semgrep_fail_severity }}
+          SEMGREP_CONFIG: ${{ inputs.semgrep_config }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          json="${OUT_DIR}/semgrep.json"
+          md="${OUT_DIR}/report.md"
+          if [ "$SCAN_OUTCOME" != "success" ] || [ ! -s "$json" ]; then
+            { echo "Semgrep did not finish, so there are no findings to show. See the [workflow run](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID})."; } > "$md"
+            { echo "status=failure"; echo "summary=scan failed"; } >> "$GITHUB_OUTPUT"
+            cat "$md" >> "$GITHUB_STEP_SUMMARY"
+            { echo "content<<SEMGREP_REPORT_EOF"; cat "$md"; echo "SEMGREP_REPORT_EOF"; } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Severity rank: rules use ERROR/WARNING/INFO, newer ones CRITICAL/HIGH/MEDIUM/LOW.
+          rank='def rank: ({"CRITICAL":3,"HIGH":3,"ERROR":3,"MEDIUM":2,"WARNING":2,"LOW":1,"INFO":1}[ascii_upcase] // 1);'
+          case "$(echo "$FAIL_SEVERITY" | tr '[:lower:]' '[:upper:]')" in
+            ERROR) limit=3 ;; WARNING) limit=2 ;; INFO) limit=1 ;; NONE) limit=99 ;;
+            *) echo "::error::semgrep_fail_severity must be ERROR, WARNING, INFO or none, not '${FAIL_SEVERITY}'"; exit 1 ;;
+          esac
+
+          total=$(jq '.results | length' "$json")
+          high=$(jq "${rank} [.results[] | select((.extra.severity // \"INFO\" | rank) == 3)] | length" "$json")
+          medium=$(jq "${rank} [.results[] | select((.extra.severity // \"INFO\" | rank) == 2)] | length" "$json")
+          low=$(jq "${rank} [.results[] | select((.extra.severity // \"INFO\" | rank) == 1)] | length" "$json")
+          failing=$(jq --argjson limit "$limit" "${rank} [.results[] | select((.extra.severity // \"INFO\" | rank) >= \$limit)] | length" "$json")
+          # PartialParsing (a file Semgrep parsed only in part, common for workflow YAML) is noise.
+          real_errors='[.errors[] | select(.type | tostring | test("PartialParsing") | not)]'
+          errors=$(jq "${real_errors} | length" "$json")
+
+          # Annotations on the changed lines (GitHub shows at most 50 per step).
+          jq -r "${rank}"' .results[:50][] |
+            (if (.extra.severity // "INFO" | rank) == 3 then "error" elif (.extra.severity // "INFO" | rank) == 2 then "warning" else "notice" end) as $lvl |
+            "::\($lvl) file=\(.path),line=\(.start.line),endLine=\(.end.line),title=semgrep \(.check_id | split(".") | last)::\(.extra.message | gsub("\n"; " ") | .[:400])"' "$json"
+
+          # Same shape as the Grype section: colour per severity, zero counts left out.
+          counts=""
+          [ "$high" -gt 0 ] && counts="${counts:+${counts} · }🟠 ${high} error"
+          [ "$medium" -gt 0 ] && counts="${counts:+${counts} · }🟡 ${medium} warning"
+          [ "$low" -gt 0 ] && counts="${counts:+${counts} · }🔵 ${low} info"
+          if [ "$total" -eq 0 ]; then summary="no new findings"; else summary="${total} new · ${counts}"; fi
+          [ "$errors" -gt 0 ] && summary="${summary} · ${errors} scan errors"
+          if [ "$failing" -gt 0 ]; then status=failure; elif [ "$total" -gt 0 ] || [ "$errors" -gt 0 ]; then status=warning; else status=success; fi
+
+          {
+            echo "##### 🛡️ Semgrep code scan"
+            echo ""
+            if [ "$total" -gt 0 ]; then echo "**${total} new findings:** ${counts// · /, }"; else echo "**No new findings.**"; fi
+            echo ""
+            if [ -n "$BASE_SHA" ]; then
+              echo "Findings the PR adds, compared with the base commit \`${BASE_SHA:0:7}\`. Rules: \`${SEMGREP_CONFIG}\`; failure threshold: \`${FAIL_SEVERITY}\`."
+            else
+              echo "Every finding in the repository. Rules: \`${SEMGREP_CONFIG}\`; failure threshold: \`${FAIL_SEVERITY}\`."
+            fi
+            echo ""
+            if [ "$total" -gt 0 ]; then
+              shown=$(( total < 20 ? total : 20 ))
+              echo "<details>"
+              echo "<summary>Top ${shown} findings (of ${total}, sorted by severity)</summary>"
+              echo ""
+              echo "| Severity | Rule | Location | Message |"
+              echo "|---|---|---|---|"
+              jq -r --arg url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/blob/${HEAD_SHA}" "${rank}"' .results
+                | sort_by(-(.extra.severity // "INFO" | rank), .path, .start.line) | .[:20][]
+                | (.extra.severity // "INFO" | rank) as $r
+                | "| \(if $r == 3 then "🟠" elif $r == 2 then "🟡" else "🔵" end) \(.extra.severity // "INFO" | ascii_downcase | (.[:1] | ascii_upcase) + .[1:]) | [\(.check_id | split(".") | last)](\(.extra.metadata.source // .extra.metadata.shortlink // "https://semgrep.dev/r/\(.check_id)")) | [\(.path):\(.start.line)](\($url)/\(.path)#L\(.start.line)) | \(.extra.message | gsub("\n"; " ") | gsub("\\|"; "\\|") | .[:200]) |"' "$json"
+              echo ""
+              [ "$total" -gt 20 ] && echo "_The other $(( total - 20 )) are in the \`semgrep\` artifact and the job summary annotations._" && echo ""
+              echo "</details>"
+              echo ""
+              echo "To silence a false positive, add \`// nosemgrep: <rule-id>\` on the line, or list the path in \`.semgrepignore\`."
+            fi
+            if [ "$errors" -gt 0 ]; then
+              echo ""
+              echo "<details><summary>${errors} files or rules Semgrep could not scan</summary>"
+              echo ""
+              jq -r "${real_errors}"' | .[:20][] | "- \(.type // "error" | tostring | .[:60]): \(.path // "" ) \(.message // "" | gsub("\n"; " ") | .[:200])"' "$json"
+              echo ""
+              echo "</details>"
+            fi
+          } > "$md"
+          cat "$md" >> "$GITHUB_STEP_SUMMARY"
+          { echo "status=${status}"; echo "summary=${summary}"; echo "failing=${failing}"; } >> "$GITHUB_OUTPUT"
+          { echo "content<<SEMGREP_REPORT_EOF"; cat "$md"; echo "SEMGREP_REPORT_EOF"; } >> "$GITHUB_OUTPUT"
+
+      - name: Upload the Semgrep results
+        if: always() && steps.scan.outcome != 'skipped'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: semgrep
+          path: |
+            ${{ runner.temp }}/semgrep/semgrep.json
+            ${{ runner.temp }}/semgrep/semgrep.sarif
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: "Add Semgrep to the PR report"
+        if: always() && inputs.pr_report_enabled && steps.report.outputs.status != ''
+        uses: hwinther/reusable-workflows/.github/actions/pr-report-section@v2
+        with:
+          id: semgrep
+          title: Semgrep
+          status: ${{ steps.report.outputs.status }}
+          summary: ${{ steps.report.outputs.summary }}
+          content_file: ${{ runner.temp }}/semgrep/report.md
+          order: "15"
+
+      - name: "Create or update PR comment for Semgrep"
+        uses: hwinther/reusable-workflows/.github/actions/_sticky-pr-comment@v2
+        if: always() && !inputs.pr_report_enabled && steps.report.outputs.status != ''
+        # The result is in the job summary too; a comment that can't be posted must not fail the scan.
+        continue-on-error: true
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          comment_identifier: "semgrep"
+          comment_content: ${{ steps.report.outputs.content }}
+
+      - name: Fail on findings at or above the threshold
+        if: steps.report.outputs.failing != '' && steps.report.outputs.failing != '0'
+        env:
+          FAILING: ${{ steps.report.outputs.failing }}
+          FAIL_SEVERITY: ${{ inputs.semgrep_fail_severity }}
+        run: |
+          echo "::error::Semgrep found ${FAILING} new findings at or above ${FAIL_SEVERITY}."
+          exit 1
