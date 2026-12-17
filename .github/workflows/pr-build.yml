@@ -1065,13 +1065,19 @@ jobs:
             (if (.extra.severity // "INFO" | rank) == 3 then "error" elif (.extra.severity // "INFO" | rank) == 2 then "warning" else "notice" end) as $lvl |
             "::\($lvl) file=\(.path),line=\(.start.line),endLine=\(.end.line),title=semgrep \(.check_id | split(".") | last)::\(.extra.message | gsub("\n"; " ") | .[:400])"' "$json"
 
-          if [ "$total" -eq 0 ]; then summary="no new findings"; else summary="${total} new: ${high} error, ${medium} warning, ${low} info"; fi
+          # Same shape as the Grype section: colour per severity, zero counts left out.
+          counts=""
+          [ "$high" -gt 0 ] && counts="${counts:+${counts} · }🟠 ${high} error"
+          [ "$medium" -gt 0 ] && counts="${counts:+${counts} · }🟡 ${medium} warning"
+          [ "$low" -gt 0 ] && counts="${counts:+${counts} · }🔵 ${low} info"
+          if [ "$total" -eq 0 ]; then summary="no new findings"; else summary="${total} new · ${counts}"; fi
           [ "$errors" -gt 0 ] && summary="${summary} · ${errors} scan errors"
           if [ "$failing" -gt 0 ]; then status=failure; elif [ "$total" -gt 0 ] || [ "$errors" -gt 0 ]; then status=warning; else status=success; fi
 
           {
-            case "$status" in success) icon="✅" ;; warning) icon="⚠️" ;; *) icon="❌" ;; esac
-            echo "## ${icon} Semgrep: ${summary}"
+            echo "##### 🛡️ Semgrep code scan"
+            echo ""
+            if [ "$total" -gt 0 ]; then echo "**${total} new findings:** ${counts// · /, }"; else echo "**No new findings.**"; fi
             echo ""
             if [ -n "$BASE_SHA" ]; then
               echo "Findings the PR adds, compared with the base commit \`${BASE_SHA:0:7}\`. Rules: \`${SEMGREP_CONFIG}\`; failure threshold: \`${FAIL_SEVERITY}\`."
@@ -1080,12 +1086,19 @@ jobs:
             fi
             echo ""
             if [ "$total" -gt 0 ]; then
+              shown=$(( total < 20 ? total : 20 ))
+              echo "<details>"
+              echo "<summary>Top ${shown} findings (of ${total}, sorted by severity)</summary>"
+              echo ""
               echo "| Severity | Rule | Location | Message |"
               echo "|---|---|---|---|"
               jq -r --arg url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/blob/${HEAD_SHA}" "${rank}"' .results
-                | sort_by(-(.extra.severity // "INFO" | rank), .path, .start.line) | .[:100][]
-                | "| \(.extra.severity // "INFO") | [\(.check_id | split(".") | last)](\(.extra.metadata.source // .extra.metadata.shortlink // "https://semgrep.dev/r/\(.check_id)")) | [\(.path):\(.start.line)](\($url)/\(.path)#L\(.start.line)) | \(.extra.message | gsub("\n"; " ") | gsub("\\|"; "\\|") | .[:200]) |"' "$json"
-              [ "$total" -gt 100 ] && echo "" && echo "_Showing 100 of ${total}; the rest are in the \`semgrep\` artifact._"
+                | sort_by(-(.extra.severity // "INFO" | rank), .path, .start.line) | .[:20][]
+                | (.extra.severity // "INFO" | rank) as $r
+                | "| \(if $r == 3 then "🟠" elif $r == 2 then "🟡" else "🔵" end) \(.extra.severity // "INFO" | ascii_downcase | (.[:1] | ascii_upcase) + .[1:]) | [\(.check_id | split(".") | last)](\(.extra.metadata.source // .extra.metadata.shortlink // "https://semgrep.dev/r/\(.check_id)")) | [\(.path):\(.start.line)](\($url)/\(.path)#L\(.start.line)) | \(.extra.message | gsub("\n"; " ") | gsub("\\|"; "\\|") | .[:200]) |"' "$json"
+              echo ""
+              [ "$total" -gt 20 ] && echo "_The other $(( total - 20 )) are in the \`semgrep\` artifact and the job summary annotations._" && echo ""
+              echo "</details>"
               echo ""
               echo "To silence a false positive, add \`// nosemgrep: <rule-id>\` on the line, or list the path in \`.semgrepignore\`."
             fi
