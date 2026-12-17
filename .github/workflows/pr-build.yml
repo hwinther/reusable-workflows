@@ -1055,7 +1055,9 @@ jobs:
           medium=$(jq "${rank} [.results[] | select((.extra.severity // \"INFO\" | rank) == 2)] | length" "$json")
           low=$(jq "${rank} [.results[] | select((.extra.severity // \"INFO\" | rank) == 1)] | length" "$json")
           failing=$(jq --argjson limit "$limit" "${rank} [.results[] | select((.extra.severity // \"INFO\" | rank) >= \$limit)] | length" "$json")
-          errors=$(jq '.errors | length' "$json")
+          # PartialParsing (a file Semgrep parsed only in part, common for workflow YAML) is noise.
+          real_errors='[.errors[] | select(.type | tostring | test("PartialParsing") | not)]'
+          errors=$(jq "${real_errors} | length" "$json")
 
           # Annotations on the changed lines (GitHub shows at most 50 per step).
           jq -r "${rank}"' .results[:50][] |
@@ -1090,7 +1092,7 @@ jobs:
               echo ""
               echo "<details><summary>${errors} files or rules Semgrep could not scan</summary>"
               echo ""
-              jq -r '.errors[:20][] | "- \(.type // "error" | tostring | .[:60]): \(.path // "" ) \(.message // "" | gsub("\n"; " ") | .[:200])"' "$json"
+              jq -r "${real_errors}"' | .[:20][] | "- \(.type // "error" | tostring | .[:60]): \(.path // "" ) \(.message // "" | gsub("\n"; " ") | .[:200])"' "$json"
               echo ""
               echo "</details>"
             fi
