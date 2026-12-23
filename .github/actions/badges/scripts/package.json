@@ -9,6 +9,6 @@
   },
   "dependencies": {
     "badge-maker": "6.0.0",
-    "fast-xml-parser": "5.12.0"
+    "fast-xml-parser": "5.12.1"
   }
 }
