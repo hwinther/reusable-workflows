@@ -27,7 +27,7 @@ different workflows. `pr-report.yml` replaces them with one comment per PR:
    It calls `pr-report.yml`, which finds every `pull_request` run for the PR's head commit,
    downloads their `pr-report-*` artifacts and renders the comment: a table, then one collapsible
    section per report, open when its status is not success, skipped or neutral. Workflows still
-   running are listed as ⏳.
+   running are listed as ⏳ (all of them, or only those in `running_workflows`; see below).
 3. Each run renders the whole comment again from the artifacts, so runs for the same commit can
    cancel each other (`cancel-in-progress`), and nothing is lost. A run for a commit the PR has
    moved past does nothing. A section uploaded again (a re-run) replaces the earlier one.
@@ -55,6 +55,22 @@ jobs:
       pull-requests: write
     uses: hwinther/reusable-workflows/.github/workflows/pr-report.yml@<sha> # vX.Y.Z
 ```
+
+The comment is rendered when one of `workflows:` completes, but by default it lists every
+`pull_request` workflow of the commit that hasn't finished. A slower workflow outside that list then
+stays in the comment as "running" after it has ended. In a repo with such workflows, name the ones to
+list, one per line, normally the same as in `workflows:`:
+
+```yaml
+    with:
+      running_workflows: |
+        CI
+        Container
+        PR e2e
+```
+
+Names are compared as a whole, so spaces and commas in them are fine. The input only affects the ⏳
+rows; sections are collected from every run.
 
 Then turn sections on where they come from. For `pr-build.yml`:
 

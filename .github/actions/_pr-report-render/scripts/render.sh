@@ -4,6 +4,7 @@
 #   REPORTS_DIR        runs/<run_id>/<artifact>/{status.json,report.md}
 #   SHA                the commit the report is for
 #   IN_PROGRESS        workflows still running for SHA, one name per line
+#   RUNNING_WORKFLOWS  the names in IN_PROGRESS to show, one per line (default: empty, show them all)
 #   RUNS_URL           e.g. https://github.com/o/r/actions/runs (a section links to its run)
 #   AGGREGATOR_URL     the run that rendered this (footer)
 #   OUT_MD             where to write the markdown
@@ -16,6 +17,29 @@ MAX_SECTION_CHARS="${MAX_SECTION_CHARS:-12000}"
 NOW="${NOW:-$(date -u '+%Y-%m-%d %H:%M UTC')}"
 work="$(mktemp -d "${RUNNER_TEMP:-/tmp}/pr-report.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
+
+trim() {
+  local s="$1"
+  s="${s#"${s%%[![:space:]]*}"}"
+  printf '%s' "${s%"${s##*[![:space:]]}"}"
+}
+
+# Keep only the running workflows the caller lists: whole names, compared literally. A workflow whose
+# end doesn't trigger a new report would otherwise stay in the comment as running.
+if [[ "${RUNNING_WORKFLOWS:-}" =~ [^[:space:]] ]]; then
+  shown=""
+  while IFS= read -r wf; do
+    wf="$(trim "$wf")"
+    [ -n "$wf" ] || continue
+    while IFS= read -r wanted; do
+      if [ "$wf" = "$(trim "$wanted")" ]; then
+        shown+="$wf"$'\n'
+        break
+      fi
+    done <<< "$RUNNING_WORKFLOWS"
+  done <<< "${IN_PROGRESS:-}"
+  IN_PROGRESS="$shown"
+fi
 
 # One JSON object per valid status.json; a broken or foreign file is skipped, not fatal.
 : > "$work/entries"
