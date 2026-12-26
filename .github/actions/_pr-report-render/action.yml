@@ -18,6 +18,10 @@ inputs:
     required: false
     description: "Workflows still running for the commit, one name per line."
     default: ""
+  running_workflows:
+    required: false
+    description: "Names from in_progress to list as running, one per line. Empty = all of them."
+    default: ""
   out_md:
     required: true
     description: "Where to write the markdown."
@@ -34,6 +38,7 @@ runs:
         REPORTS_DIR: ${{ inputs.reports_dir }}
         SHA: ${{ inputs.sha }}
         IN_PROGRESS: ${{ inputs.in_progress }}
+        RUNNING_WORKFLOWS: ${{ inputs.running_workflows }}
         OUT_MD: ${{ inputs.out_md }}
         MAX_SECTION_CHARS: ${{ inputs.max_section_chars }}
         RUNS_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs

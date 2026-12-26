@@ -58,6 +58,29 @@ ok "footer links the aggregator" 'grep -qx "<sub>Updated 2026-11-28 12:00 UTC by
 render empty
 ok "no reports says so" 'grep -qx "No reports for this commit yet." "$WORK/empty/out.md"'
 
+# --- running_workflows: which unfinished workflows are listed
+unfinished=$'CI\nE2E\nE2E nightly\nBuild, test and lint\nMS-DOS 4.00'
+# running <case> <expected names, one per line>: the ⏳ rows are exactly these
+running() { [ "$(sed -n 's/^| ⏳ \(.*\) | running | |$/\1/p' "$WORK/$1/out.md")" = "$2" ]; }
+for c in run-all run-blank run-two run-names run-none run-literal; do
+  section "$c" 500 pr-report-x '{"id":"x","title":"X","status":"success"}' "fine\n"
+done
+render run-all IN_PROGRESS="$unfinished"
+ok "without the list every unfinished workflow is shown" 'running run-all "$unfinished"'
+render run-blank IN_PROGRESS="$unfinished" RUNNING_WORKFLOWS=$'\n  \n'
+ok "a blank list is the same as none" 'cmp -s "$WORK/run-all/out.md" "$WORK/run-blank/out.md"'
+two=$'CI\nE2E'
+render run-two IN_PROGRESS="$unfinished" RUNNING_WORKFLOWS="$two"
+ok "only listed workflows are shown, by whole name" 'running run-two "$two"'
+names=$'Build, test and lint\nMS-DOS 4.00'
+render run-names IN_PROGRESS="$unfinished" RUNNING_WORKFLOWS=$'  Build, test and lint \r\nMS-DOS 4.00\n'
+ok "names with spaces and commas, indented, with CRLF" 'running run-names "$names"'
+render run-none IN_PROGRESS="MS-DOS 4.00" RUNNING_WORKFLOWS="$two"
+ok "no listed workflow unfinished: no running rows" 'running run-none ""'
+ok "the sections are still there" 'grep -qF "| ✅ X | passed |" "$WORK/run-none/out.md"'
+render run-literal IN_PROGRESS="$unfinished" RUNNING_WORKFLOWS="*"$'\nE2.\n$(touch '"$WORK/injected)"
+ok "patterns and shell syntax are plain text" 'running run-literal "" && [ ! -e "$WORK/injected" ]'
+
 # --- long section body is capped with the fence closed
 long=$'```\n'; for i in $(seq 1 300); do long+="line $i of the output"$'\n'; done
 section long 300 pr-report-tests '{"id":"tests","title":"Tests","status":"failure"}' "$long"

@@ -45,6 +45,11 @@ on:
         type: string
         description: "PR to comment on, instead of the one the commit belongs to."
         default: ""
+      running_workflows:
+        required: false
+        type: string
+        description: "Newline-separated workflow names to list as running while they haven't finished; names must match exactly. Use the names in the caller's `workflow_run.workflows`: the comment isn't rendered again when another workflow ends, so that one would stay listed as running. Empty = every unfinished pull_request workflow of the commit."
+        default: ""
       runs_on:
         required: false
         type: string
@@ -155,6 +160,7 @@ jobs:
           reports_dir: ${{ steps.collect.outputs.dir }}
           sha: ${{ steps.target.outputs.sha }}
           in_progress: ${{ steps.collect.outputs.in_progress }}
+          running_workflows: ${{ inputs.running_workflows }}
           out_md: ${{ runner.temp }}/pr-report.md
 
       - name: Read the report
