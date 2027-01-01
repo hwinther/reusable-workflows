@@ -766,6 +766,7 @@ jobs:
                 # For each non-passing test: file/title/project/status + first line of the first error,
                 # ANSI-stripped and truncated to 240 chars. Errors may live under .results[].errors[] or
                 # the singular .results[].error — collect both, pick the first non-null.
+                # jq 1.6 (in the Playwright image) rejects keywords as variable names, such as $label.
                 jq -r '
                   [ .suites[] | recurse(.suites[]?) | .specs[]? as $s
                     | $s.tests[] | select(.status != "expected" and .status != "skipped") as $t
@@ -774,8 +775,8 @@ jobs:
                     | ( $raw | gsub("\\x1b\\[[0-9;]+m"; "") | split("\n")[0] | .[0:240] ) as $msg
                     | ( if $t.expectedStatus == "failed" and $t.status == "unexpected"
                         then "passed, but marked `test.fail`: remove the marker if the bug is fixed"
-                        else $t.status end ) as $label
-                    | "- `\($s.file // "")` — \($s.title) [\($t.projectName // "")] (\($label))"
+                        else $t.status end ) as $outcome
+                    | "- `\($s.file // "")` — \($s.title) [\($t.projectName // "")] (\($outcome))"
                       + ( if ($msg | length) == 0 then "" else "\n  > " + $msg end )
                   ] | unique[]
                 ' "$REPORT_JSON"
